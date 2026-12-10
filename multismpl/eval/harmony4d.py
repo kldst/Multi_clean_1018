@@ -22,7 +22,7 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 from multismpl.body.smplx_body import _get_smplx_model, set_smplx_model_root
-from multismpl.eval.common import load_smpl_jreg, load_smplx2smpl, smpl22_metrics
+from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, feedforward_selection, load_smpl_jreg, load_smplx2smpl, smpl22_metrics
 from multismpl.eval.protocols.common import PVE_MATCH_THRESH_MM
 from multismpl.eval.protocols.harmony4d import aggregate, pair_metrics
 from multismpl.paths import PATHS
@@ -34,6 +34,7 @@ def main():
     ap.add_argument('--pred-dir', type=Path, required=True)
     ap.add_argument('--infer-dir', type=Path, default=None, help='--kind fit: the inference folder (GT, cameras)')
     ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--select', choices=FF_SELECT, default='top2nms', help=FF_SELECT_HELP)
     ap.add_argument('--per-frame', type=Path, default=None, help='also write every scored frame\'s nogate pairs (json)')
     ap.add_argument('--gt-all', type=Path, default=None,
                     help='score EVERY frame with the GT from multismpl.eval.harmony4d_gt (default: the evaluator\'s '
@@ -55,7 +56,7 @@ def main():
             continue
         g = np.load(f)
         if opt.kind == 'infer':                   # camera-0 coordinates, trans = pelvis
-            P_, B_, A_ = g['pose'], g['beta'], g['trans']
+            P_, B_, A_ = feedforward_selection(dict(g), opt.select)
         elif opt.kind == 'fit':                   # world = camera 0 (E[0] = [I|0])
             d = np.load(opt.pred_dir / f.name)
             P_, B_, A_ = d['pose'], d['beta'], d['anchor']
@@ -112,7 +113,7 @@ def main():
             per_act[act]['gt'] += len(gv)
             n_gt += len(gv)
             n += 1
-    out = {'kind': opt.kind, 'pred_dir': str(opt.pred_dir), 'clips_scored': n,
+    out = {'kind': opt.kind, 'pred_dir': str(opt.pred_dir), **({'select': opt.select} if opt.kind == 'infer' else {}), 'clips_scored': n,
            'frames': 'all' if opt.gt_all else 'eval_h4d_nano.py scored frames (every 10th clip)',
            'protocol': 'eval_h4d_nano.py metric (H36M-14, regressed pelvis, cam0, Hungarian on PVE)'}
     for m in rec:

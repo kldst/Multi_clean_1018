@@ -14,7 +14,9 @@ videos (V views) ─► network ──────────► top-k slots �
 
 The same three steps run on every dataset:
 1. **top-k**: per frame, the k most present slots (3D NMS where the benchmark's evaluator uses it; singles: causal
-   top-1). This is the "network" score. The inference also stores 4 mask-ranked candidates per frame (the top-k slots
+   top-1); these seed the tracking. The "network" score is separate and the same on every dataset: per frame the 2 most
+   present slots with 3D NMS (0.25 m), each GT person matched to the nearest one (`--select top2nms`, the evaluators'
+   default for `--kind infer`). The inference also stores 4 mask-ranked candidates per frame (the top-k slots
    first, then other slots whose masks are visible in at least half of the views).
 2. **Joint Candidate Tracking**: places every candidate in 3D by triangulating its mask centroids and links candidates
    into P person tracks, all people assigned jointly per frame (Hungarian on motion + mask IoU + confidence). It can
@@ -36,8 +38,8 @@ TTO rows alike.
 |---|---|---|---|
 | MAMMA Dance (18 seq., 2 people, 4 views) | SMPL-22 | 54.94 / 39.28 | **41.72 / 30.60** |
 | CHI3D s04 (MV4DHMR `test.py` protocol) | H36M-14 | 57.82 / 34.13 | **44.44 / 29.40** |
-| MAMMA singles (22 seq.) | SMPL-22 | 60.91 / 42.80 | **48.49 / 36.29** |
-| Harmony4D test (close interaction) | SMPL-22 | 56.72 / 39.27 | **44.28 / 32.41** |
+| MAMMA singles (22 seq.) | SMPL-22 | 61.69 / 43.60 | **48.49 / 36.29** |
+| Harmony4D test (close interaction) | SMPL-22 | 56.91 / 39.26 | **44.28 / 32.41** |
 
 The model was not trained on CHI3D. Comparisons with other methods under the same protocols, and how every number is
 computed, are in [docs/RESULTS.md](docs/RESULTS.md).
@@ -75,8 +77,31 @@ OUT=outputs/markerless scripts/run_markerless.sh                                
 OUT=outputs/markerless scripts/run_markerless.sh 260216_MultiMama_3_assist_walk_101100_1
 ```
 
+For Harmony4D, run inference directly or use the same module to select and export camera views.
+
+```bash
+python -m multismpl.inference.harmony4d --out outputs/harmony4d/infer
+python -m multismpl.inference.harmony4d select-views --out views.json
+python -m multismpl.inference.harmony4d export --views-json views.json --out outputs/harmony4d/export
+```
+
+Pass `--views-json views.json` to inference to use the same cameras as the export.
+The optional `select-views` command uses ground-truth joints. For the default benchmark, use the seeded camera selection.
+
 Every command takes `--help`. Each step skips sequences whose output already exists, so runs can be resumed.
 `LEGACY=1 scripts/run_benchmark.sh ...` (or `multismpl.tto.run --tracker slots`) runs the older per-dataset trackers.
+
+### Frame-by-frame, without cameras or TTO
+
+If the per-frame top-k selection is not good enough, and you cannot use calibrated cameras, the offline JCT or TTO
+(for example on a live stream), link the candidates frame by frame instead.
+This uses only the network's pelvis, presence and silhouettes.
+
+```bash
+python -m multismpl.tto.online --infer outputs/dance/infer --out outputs/dance/online   # then any eval with --kind fit
+```
+
+See [docs/ONLINE_TRACKING.md](docs/ONLINE_TRACKING.md) for the rule, why each part is there, and results.
 
 ## Train
 
@@ -102,14 +127,15 @@ multismpl/
   body/               SMPL-X decoding and coordinate conversions
   data/               image preprocessing and the Harmony4D loader
   inference/          step 1, one module per dataset (mamma, chi3d, harmony4d)
-  tto/                step 2: silhouette losses, triangulation, tracking (JCT), the fit, CLI (run.py)
+  tto/                step 2: silhouette losses, triangulation, tracking (JCT), the fit, CLI (run.py),
+                      online.py (frame-by-frame tracking without cameras)
   eval/               step 3: one evaluator per benchmark; protocols/ holds the official protocol code
   train/              training: launch.py (entry), trainer.py, losses, utils/ (optimizer, checkpoints, logging)
 configs/              model_nano4.yaml (architecture of the released checkpoint), paths.example.yaml,
                       train/train_mamma_harmony4d.yaml
 scripts/              run_benchmark.sh, run_markerless.sh
 tests/                CPU tests on synthetic data (pytest)
-docs/                 RESULTS.md
+docs/                 RESULTS.md, ONLINE_TRACKING.md
 ```
 
 ## Tests

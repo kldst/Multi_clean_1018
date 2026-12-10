@@ -18,6 +18,7 @@ Per sequence <out>/<seq>.npz:
 import argparse
 import copy
 import json
+import os
 import re
 import multiprocessing as mp
 import time
@@ -54,19 +55,22 @@ def run_sequence(model, seq_dir, opt, device):
     views, people, C = opt.views, opt.people, opt.candidates
     cams = [dict(np.load(seq_dir / opt.meta_dir / f'{v}.npz')) for v in views]
     video_dir = seq_dir / opt.video_dir
+    
     if not video_dir.is_dir() and (seq_dir / 'videos').is_dir():      # some downloads unpack to videos/
         video_dir = seq_dir / 'videos'
     n = int(np.load(seq_dir / opt.meta_dir / 'global.npz')['frames_len'])
+    
     if opt.max_frames:
         n = min(n, opt.max_frames)
     ctx = mp.get_context('spawn')
     queues = [ctx.Queue(maxsize=2) for _ in views]
     workers = [ctx.Process(target=video_worker, args=(video_dir / f'{v}.mp4', c, n, q), daemon=True)
                for v, c, q in zip(views, cams, queues)]
+    
     for w in workers:
         w.start()
     V = len(views)
-    head = CachedTemporalHead(model, head_meta(V, device))
+    head = CachedTemporalHead(model, head_meta(V, device, opt.temporal_frames))
     tracker = CausalSingleTracker() if opt.select == 'track' else None
     rec = {k: [] for k in ('pose', 'beta', 'trans', 'presence', 'slots', 'masks', 'all_presence', 'all_trans',
                            'all_pose', 'all_beta')}
@@ -110,6 +114,10 @@ def run_sequence(model, seq_dir, opt, device):
     for w in workers:
         w.join(timeout=30)
     E = np.stack([c['cam_ext'][:3].astype(np.float64) for c in cams])
+    if os.environ.get('MULTISMPL_CROP_SPEC'):          # moving virtual crops: per-frame K (n,V,3,3) / E (n,V,3,4)
+        sp = np.load(os.environ['MULTISMPL_CROP_SPEC'])
+        assert [str(x) for x in sp['views']] == list(views), (sp['views'], views)
+        Ks, E = list(sp['K'][:n]), sp['E'][:n].astype(np.float64)
     np.savez_compressed(opt.out / f'{seq_dir.name}.npz', **{k: np.stack(v) for k, v in rec.items()},
                         K=np.stack(Ks), E=E, views=np.array(views))
     return n, time.time() - t0
@@ -155,6 +163,7 @@ def main():
     ap.add_argument('--meta-dir', default=None, help='camera / global npz folder (default: per dataset)')
     ap.add_argument('--video-dir', default=None, help='video folder (default: per dataset, else videos/)')
     ap.add_argument('--max-frames', type=int, default=0)
+    ap.add_argument('--temporal-frames', type=int, default=3, help='causal window of the temporal SMPL head (1 = no temporal context)')
     ap.add_argument('--device', default='cuda')
     opt = ap.parse_args()
     key, meta_dir, video_dir = DATASETS[opt.dataset]
@@ -179,7 +188,7 @@ def main():
         log[s.name] = {'frames': n, 'seconds': sec}
         print(f'{s.name}: {n} frames {sec:.0f}s ({sec / n * 1e3:.0f} ms/frame)', flush=True)
     (opt.out / f'run_{int(time.time())}.json').write_text(
-        json.dumps({'views': opt.views, 'checkpoint': str(opt.checkpoint), 'log': log}, indent=1))
+        json.dumps({'views': opt.views, 'checkpoint': str(opt.checkpoint), 'temporal_frames': opt.temporal_frames, 'log': log}, indent=1))
     print('ALL DONE', flush=True)
 
 

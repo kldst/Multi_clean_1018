@@ -63,10 +63,12 @@ def triangulate_masks(cmasks, K, E, min_px=300, drop_outliers=False):
     (>= 2 supporting views). drop_outliers: see dlt_drop_clear_outliers (else plain all-view DLT)."""
     n, C, V = cmasks.shape[:3]
     sc = IMG / G
-    Pm = np.stack([K[v] @ E[v] for v in range(V)])
+    per_frame = K.ndim == 4                            # (F,V,3,3) / (F,V,3,4): cameras move per frame
+    Pm_all = np.einsum('fvij,fvjk->fvik', K, E) if per_frame else np.stack([K[v] @ E[v] for v in range(V)])
     X = np.zeros((n, C, 3))
     ok = np.zeros((n, C), bool)
     for f in range(n):
+        Pm = Pm_all[f] if per_frame else Pm_all
         for c in range(C):
             uvs, vs = [], []
             for v in range(V):

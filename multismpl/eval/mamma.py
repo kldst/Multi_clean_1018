@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from multismpl.eval.common import prediction_world
+from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, prediction_world
 from multismpl.eval.protocols import mamma as proto
 from multismpl.paths import PATHS
 
@@ -62,13 +62,14 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--dataset-root', type=Path, default=None)
     ap.add_argument('--max-frames', type=int, default=0)
+    ap.add_argument('--select', choices=FF_SELECT, default='top2nms', help=FF_SELECT_HELP)
     opt = ap.parse_args()
     root = opt.dataset_root or (PATHS.mamma_dance if opt.dataset == 'dance' else PATHS.mamma_singles)
     singles = opt.dataset == 'singles'
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     assets = proto.load_eval_assets(str(PATHS.smplx_root), PATHS.smplx2smpl, PATHS.j_regressor_h36m, PATHS.smpl_neutral, dev)
 
-    out = {'kind': opt.kind, 'pred_dir': str(opt.pred_dir)} | ({} if singles else {'dev_sequences': DEV})
+    out = {'kind': opt.kind, 'pred_dir': str(opt.pred_dir)} | ({'select': opt.select} if opt.kind == 'infer' else {}) | ({} if singles else {'dev_sequences': DEV})
     out['per_sequence'] = {}
     splits = ['all'] if singles else ['all', 'dev', 'test']
     pairs_all, gt_all = {k: [] for k in splits}, {k: 0 for k in splits}
@@ -77,7 +78,7 @@ def main():
         seq_dir = root / seq
         if not (seq_dir / 'gt/global.npz').is_file():
             continue
-        pose, beta, pelvis = prediction_world(dict(np.load(f)), opt.kind)
+        pose, beta, pelvis = prediction_world(dict(np.load(f)), opt.kind, opt.select)
         n = len(pose) if not opt.max_frames else min(opt.max_frames, len(pose))
         pairs, n, n_people = score_sequence(assets, seq_dir, pose, beta, pelvis, n)
         res = proto.aggregate(pairs, n_people * n, len(pairs))

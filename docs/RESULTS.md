@@ -9,13 +9,15 @@ and cameras; protocols differ between benchmarks, so do not compare across table
 - **PA-**: after a similarity (Umeyama) alignment. **Transl**: pelvis position error.
 - **Ours**: checkpoint `nano4` (trained on MAMMA synthetic and Harmony4D only; never on CHI3D), 4 views, T = 3.
   **+ TTO** uses the calibrated cameras, as do all multi-view methods below.
-- **Pipeline**: top-k slots per frame (the network row) -> Joint Candidate Tracking (JCT) -> TTO, the same on every
+- **Network row**: per frame the 2 most present slots with 3D NMS (0.25 m), each GT person matched to the nearest
+  prediction (Hungarian, per frame; no identity across frames). The same on every dataset, singles included (one GT
+  person, matched to the nearer of the two). `--select stored` scores the tracking's own selection instead.
+- **Pipeline**: top-k slots per frame -> Joint Candidate Tracking (JCT) -> TTO, the same on every
   dataset (`scripts/run_benchmark.sh`, `multismpl.tto.run` defaults). `LEGACY=1 scripts/run_benchmark.sh` runs the
   earlier per-dataset tracker instead (TTO, slot tracker: dance 41.72, CHI3D 44.35 gated, singles 49.44; Harmony4D
   45.77 SMPL-22).
 - Our rows were produced with this repository on the dataset copies of this machine (MAMMA: `videos/` downloads).
-  Exception: the singles network row is the earlier run on `videos_crf16` (60.91); a rerun on this machine's
-  `videos/` copy, which the singles TTO row starts from, gives 61.13 / 43.18.
+  The singles network row is scored on the same `videos/` inference the TTO row starts from.
 
 ## MAMMA Dance — 18 sequences, 12 462 person-frames, 4 views (IOI_01/05/09/13)
 
@@ -51,11 +53,11 @@ CHI3D unless marked (‡: adapted to multi-view and fine-tuned on CHI3D by Li et
 
 ## MAMMA singles — 22 sequences, 22 188 frames, one person
 
-Gendered GT, no gate. The network's slot is chosen by causal tracking (`--select track`); TTO tracks with JCT.
+Gendered GT, no gate. Network row: top-2 + 3D NMS, the GT person matched to the nearer slot; TTO tracks with JCT.
 
 | Method | SMPL-22 | SMPL-22 PA | H36M-14 | H36M-14 PA |
 |---|---|---|---|---|
-| Ours, network | 60.91 | 42.80 | 66.51 | 44.03 |
+| Ours, network | 61.69 | 43.60 | 67.35 | 44.93 |
 | **Ours + TTO** | **48.49** | 36.29 | **53.66** | 37.81 |
 | HeatFormer (GT boxes / person count / association) | 53.78 | **34.84** | 56.34 | **34.96** |
 | MV4DHMR, 4 views | 122.34 | 59.15 | 139.35 | 65.28 |
@@ -67,7 +69,7 @@ Gendered GT, no gate. The network's slot is chosen by causal tracking (`--select
 
 | Method | SMPL-22 | SMPL-22 PA | H36M-14 | H36M-14 PA | PVE | Transl | H36M-14, 500 mm gate | recall (gated) |
 |---|---|---|---|---|---|---|---|---|
-| Ours, network | 56.72 | 39.27 | 63.24 | 41.58 | 73.81 | 102.42 | 60.80 | 99.0% |
+| Ours, network | 56.91 | 39.26 | 63.54 | 41.56 | 74.14 | 108.0 | 60.72 | 98.8% |
 | **Ours + TTO** | **44.28** | **32.41** | **50.57** | **34.94** | **58.94** | **49.9** | **49.33** | 99.7% |
 | MAMMA official pipeline, GT boxes / person count / association | 48.31 | 35.84 | 54.18 | 37.74 | 65.21 | 57.60 | – | – |
 | MAMMA official pipeline (YOLO detection) | 205.89 | 112.92 | 235.36 | 121.59 | 261.63 | 2655.3 | – | – |

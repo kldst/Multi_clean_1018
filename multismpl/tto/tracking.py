@@ -83,9 +83,15 @@ def track_slots(pelvis, masks, margin_frac=0.25):
     return perms[state], ambiguous
 
 
+def cam0(d, n):
+    """world->camera-0 extrinsics: (3,4), or (n,3,4) when the cameras move per frame (virtual crops)."""
+    E = d['E']
+    return E[:n, 0] if E.ndim == 4 else E[0]
+
+
 def tracks_from_slots(d, n):
     """d = inference npz (camera-0 gauge slots)."""
-    pose_w, pelvis_w = gauge_to_world(d['pose'][:n], d['trans'][:n], d['E'][0])
+    pose_w, pelvis_w = gauge_to_world(d['pose'][:n], d['trans'][:n], cam0(d, n))
     masks = d['masks'][:n]
     perm, amb = track_slots(pelvis_w, masks)
     P = perm.shape[1]
@@ -215,10 +221,10 @@ def tracks_from_candidates(d, n, P, drop_outlier_views=False, up_axis='z', dev='
     bystander B) then loses to A's own candidate even with a higher presence; a lone inconsistent candidate (an
     occluded person whose network depth is off) is still kept."""
     cmasks = d['cand_masks'][:n]
-    cpose_w, cpos_w = gauge_to_world(d['cand_pose'][:n], d['cand_trans'][:n], d['E'][0])
+    cpose_w, cpos_w = gauge_to_world(d['cand_pose'][:n], d['cand_trans'][:n], cam0(d, n))
     support = ((cmasks >= 128).sum((-1, -2)) > 300).mean(-1)
     # image-supported positions (an under-confident slot can have a good mask but a depth metres off)
-    Xt, tri_ok = triangulate_masks(cmasks, d['K'], d['E'], drop_outliers=drop_outlier_views)
+    Xt, tri_ok = triangulate_masks(cmasks, d['K'][:n] if d['K'].ndim == 4 else d['K'], d['E'][:n] if d['E'].ndim == 4 else d['E'], drop_outliers=drop_outlier_views)
     if up_axis == 'body':
         Xt -= up_shift * tri_ok[..., None] * body_up(cpose_w, d['cand_beta'][:n], cpos_w, d['cand_presence'][:n], dev)
     else:
@@ -236,7 +242,7 @@ def tracks_from_candidates(d, n, P, drop_outlier_views=False, up_axis='z', dev='
     ii = np.arange(n)[:, None]
     beta = d['cand_beta'][:n][ii, ci]
     masks = np.where(found[:, :, None, None, None], cmasks[ii, ci], 0)
-    pose_w, pelvis_w = gauge_to_world(d['cand_pose'][:n][ii, ci], d['cand_trans'][:n][ii, ci], d['E'][0])
+    pose_w, pelvis_w = gauge_to_world(d['cand_pose'][:n][ii, ci], d['cand_trans'][:n][ii, ci], cam0(d, n))
     # start from the triangulated position when the network pelvis disagrees by > 0.3 m
     Xc, okc = Xt[ii, ci], tri_ok[ii, ci] & found
     far = okc & (np.linalg.norm(pelvis_w - Xc, axis=-1) > 0.3)

@@ -83,7 +83,11 @@ def load_model(config_path, checkpoint, device, keep_camera_head=False):
     """Strict checkpoint load. The camera head is dropped by default (the pipeline uses calibrated cameras)."""
     model = build_model(config_path)
     ck = torch.load(checkpoint, map_location='cpu', mmap=True, weights_only=False)
-    model.load_state_dict(ck.get('model', ck), strict=True)
+    sd = ck.get('model', ck)
+    if 'smpl_multi_query_trans_rot_head.decoder.transformer.pos_embedding' in sd:   # older single-frame decoder
+        from multismpl.model.heads.pose_transformer_static import use_static_decoder
+        use_static_decoder(model)
+    model.load_state_dict(sd, strict=True)
     del ck
     if not keep_camera_head:
         model.camera_head = None

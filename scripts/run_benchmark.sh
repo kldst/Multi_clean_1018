@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # One benchmark end to end: inference -> network score -> tracking + TTO -> TTO score.
 #   OUT=<dir> [CKPT=<checkpoint>] [DEVICE=cuda|cpu] [LEGACY=1] [PY=python] scripts/run_benchmark.sh dance|singles|chi3d|harmony4d
-# Every dataset (default): top-k slots per frame (the network score; singles: causal top-1, --select track) ->
+#   [VIEWS="IOI_01 IOI_03 ..."] (dance / singles camera list; default IOI_01/05/09/13) [INFER_ARGS="..."] (extra inference flags)
+# Network score (--kind infer): per frame top-2 slots + 3D NMS, nearest-GT matching, on every dataset (evaluators' default
+#   --select top2nms). Tracking (default): top-k slots per frame (singles: causal top-1, --select track) ->
 #   Joint Candidate Tracking over 4 mask candidates (multismpl.tto.run defaults: clear-outlier triangulation, no
 #   silhouette-centre shift, consistent candidates kept among duplicates, top-k slots never merged, near-zero-presence
 #   candidates not boosted by their masks, lost tracks re-acquire clear candidates, per-person smoothing) -> TTO.
@@ -16,6 +18,8 @@ CK=${CKPT:+--checkpoint $CKPT}               # default: configs/paths.yaml
 OUT=${OUT:?set OUT=<output dir>}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)   # absolute: we cd to the repo
 DEVICE=${DEVICE:-cuda}
 LEGACY=${LEGACY:-0}
+VW=${VIEWS:+--views $VIEWS}
+XA=${INFER_ARGS:-}
 cd "$H"
 run() { echo "$(date '+%F %T') | $*"; "$PY" -W ignore -m "$@" 2>&1 | { grep -vE "Warning|warn\(" || true; }; }
 
@@ -27,12 +31,12 @@ else
 fi
 case $DS in
   dance)
-    run multismpl.inference.mamma $CK --device $DEVICE $CAND --out "$OUT/infer"
+    run multismpl.inference.mamma $CK --device $DEVICE $CAND $VW $XA --out "$OUT/infer"
     run multismpl.eval.mamma --dataset dance --kind infer --pred-dir "$OUT/infer" --out "$OUT/eval_network.json"
     run multismpl.tto.run --infer "$OUT/infer" --out "$OUT/fit" --device $DEVICE $TTO
     run multismpl.eval.mamma --dataset dance --kind fit --pred-dir "$OUT/fit" --out "$OUT/eval_fit.json" ;;
   singles)
-    run multismpl.inference.mamma $CK --device $DEVICE --dataset singles \
+    run multismpl.inference.mamma $CK --device $DEVICE --dataset singles $VW $XA \
         --people 1 --select track $CAND --out "$OUT/infer"
     run multismpl.eval.mamma --dataset singles --kind infer --pred-dir "$OUT/infer" --out "$OUT/eval_network.json"
     run multismpl.tto.run --infer "$OUT/infer" --out "$OUT/fit" --device $DEVICE $TTO

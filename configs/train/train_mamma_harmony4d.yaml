@@ -182,6 +182,10 @@ temporal_training:
   # Keep the existing local-pose smoother root-free. Root motion is supervised
   # separately below on relative SO(3) rotations, so genuine turns are preserved.
   exclude_root: true
+  # Local pose and pelvis translation: match the GT motion (relative rotation /
+  # acceleration of the GT) instead of pushing the prediction's own motion to 0.
+  pose_use_gt_motion: true
+  mesh_translate_use_gt_motion: true
   root_rotation_order: 1
   root_rotation_loss_type: l1
   weight_pose: 0.05
@@ -303,6 +307,8 @@ loss:
     temporal_mesh_translate_order: ${temporal_training.mesh_translate_order}
     temporal_loss_type: ${temporal_training.loss_type}
     temporal_exclude_root: ${temporal_training.exclude_root}
+    temporal_pose_use_gt_motion: ${temporal_training.pose_use_gt_motion}
+    temporal_mesh_translate_use_gt_motion: ${temporal_training.mesh_translate_use_gt_motion}
     temporal_root_rotation_order: ${temporal_training.root_rotation_order}
     temporal_root_rotation_loss_type: ${temporal_training.root_rotation_loss_type}
     weight_trans: 0.0

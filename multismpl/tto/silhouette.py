@@ -21,6 +21,11 @@ def gm(x, sigma, ref=10.0):
 
 def project(points, K, E):
     """points (B,N,3) world; K (V,3,3); E (V,3,4) world->cam -> uv (B,V,N,2) in 518 px, depth z (B,V,N)."""
+    if K.dim() == 4:                                   # per batch row (moving virtual crops)
+        xc = torch.einsum('bvij,bnj->bvni', E[..., :3], points) + E[:, :, None, :, 3]
+        z = xc[..., 2]
+        uv = xc[..., :2] / z.clamp_min(1e-4)[..., None]
+        return uv * torch.stack([K[..., 0, 0], K[..., 1, 1]], -1)[:, :, None] + K[:, :, None, :2, 2], z
     xc = torch.einsum('vij,bnj->bvni', E[:, :, :3], points) + E[None, :, None, :, 3]
     z = xc[..., 2]
     uv = xc[..., :2] / z.clamp_min(1e-4)[..., None]

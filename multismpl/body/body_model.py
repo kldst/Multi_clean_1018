@@ -31,6 +31,16 @@ def decode_anchor(pose, beta, anchor, with_vertices=True):
 def gauge_to_world(pose, trans, E0):
     """Camera-0-gauge prediction -> world. pose (...,72) numpy, trans (...,3) pelvis, E0 (3,4) world->cam0.
     Only the global orientation and the pelvis change. Returns (pose_world, pelvis_world)."""
+    E0 = np.asarray(E0, np.float64)
+    if E0.ndim == 3:                                   # per-frame camera 0 (moving virtual crops): E0 (n,3,4)
+        R0, t0 = E0[:, :3, :3], E0[:, :3, 3]
+        p = pose.copy()
+        shp = p.shape[:-1]
+        Rg = axis_angle_to_rotmat(torch.tensor(p.reshape(-1, 72)[:, :3], dtype=torch.float64))[:, 0].reshape(*shp, 3, 3)
+        Rt = torch.tensor(R0).transpose(-1, -2).reshape(len(R0), *([1] * (len(shp) - 1)), 3, 3)
+        p.reshape(-1, 72)[:, :3] = rotmat_to_axis_angle((Rt @ Rg).reshape(-1, 3, 3)).numpy()
+        tb = t0.reshape(len(t0), *([1] * (len(shp) - 1)), 3)
+        return p, np.einsum('...j,...jk->...k', trans - tb, R0.reshape(len(R0), *([1] * (len(shp) - 1)), 3, 3))
     R0, t0 = E0[:, :3], E0[:, 3]
     p = pose.copy()
     Rg = axis_angle_to_rotmat(torch.tensor(p.reshape(-1, 72)[:, :3], dtype=torch.float64))[:, 0]

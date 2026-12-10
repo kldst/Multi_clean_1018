@@ -258,8 +258,8 @@ def compute_temporal_smpl_smoothness(
     mesh_translate_order: int = 2,
     loss_type: str = "l1",
     exclude_root: bool = True,
-    pose_use_gt_motion: bool = False,
-    mesh_translate_use_gt_motion: bool = False,
+    pose_use_gt_motion: bool = True,
+    mesh_translate_use_gt_motion: bool = True,
     root_rotation_order: int = 1,
     root_rotation_loss_type: str = "l1",
     root_trust: torch.Tensor | None = None,
@@ -271,8 +271,9 @@ def compute_temporal_smpl_smoothness(
     loss. ``batch['temporal_shape'] == [B,T]`` is the sole opt-in marker.
     Missing people are removed with products of ``has_smpl`` over every frame in
     the finite-difference stencil. Beta is a prediction smoothness prior. Root
-    motion, and optionally local pose and mesh translation motion, are supervised
-    against GT so that intentional motion is preserved.
+    motion, and by default local pose and mesh translation motion, are supervised
+    against GT so that intentional motion is preserved (set the *_use_gt_motion
+    flags to False to push the prediction's own motion to 0 instead).
     """
     pred_pose = predictions["smpl_pose"]
     zero = pred_pose.sum() * 0.0
@@ -530,8 +531,8 @@ def compute_smpl_loss(
     temporal_mesh_translate_order: int = 2,
     temporal_loss_type: str = "l1",
     temporal_exclude_root: bool = True,
-    temporal_pose_use_gt_motion: bool = False,
-    temporal_mesh_translate_use_gt_motion: bool = False,
+    temporal_pose_use_gt_motion: bool = True,
+    temporal_mesh_translate_use_gt_motion: bool = True,
     temporal_root_rotation_order: int = 1,
     temporal_root_rotation_loss_type: str = "l1",
     use_gt: bool = False,

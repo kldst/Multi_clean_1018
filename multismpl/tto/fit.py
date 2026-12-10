@@ -46,7 +46,8 @@ class SequenceFit:
         n, P = self.n, self.P
         self.K = torch.tensor(K, device=dev, dtype=torch.float32)
         self.E = torch.tensor(E, device=dev, dtype=torch.float32)
-        self.V = V = self.E.shape[0]
+        self.V = V = self.E.shape[-3]
+        self.per_frame = self.K.dim() == 4             # (F,V,3,3): cameras move per frame (virtual crops)
         self.tracks = tracks
         self.joint = opt.mode == 'joint'
 
@@ -90,15 +91,21 @@ class SequenceFit:
         j, v = decode_anchor(pose, bt, self.pelvis[s:e].reshape(b * P, 3))
         return j.view(b, P, -1, 3), v.view(b, P, -1, 3)
 
-    def project_inside_vertices(self, v):
-        """v (b,P,10475,3) -> uv (b,P,V,N,2), z (b,P,V,N) of the inside-term vertex subset."""
+    def cams(self, s, e, rep=1):
+        """Cameras for frames [s,e): static (V,..), or per frame repeated rep times per frame (batch rows)."""
+        if not self.per_frame:
+            return self.K, self.E
+        return self.K[s:e].repeat_interleave(rep, 0), self.E[s:e].repeat_interleave(rep, 0)
+
+    def project_inside_vertices(self, v, s=0, e=None):
+        """v (b,P,10475,3) of frames [s,e) -> uv (b,P,V,N,2), z (b,P,V,N) of the inside-term vertex subset."""
         b = v.shape[0]
-        uv, z = project(v.reshape(-1, N_VERTS, 3)[:, self.v_inside], self.K, self.E)
+        uv, z = project(v.reshape(-1, N_VERTS, 3)[:, self.v_inside], *self.cams(s, s + b, self.P))
         return uv.view(b, self.P, self.V, -1, 2), z.view(b, self.P, self.V, -1)
 
     def cover_distances(self, s, e, v_p, p):
         """Distance (px) from each cover sample of person p to the nearest projected vertex: (b*V, n_cover)."""
-        uvs, _ = project(v_p[:, self.v_cover], self.K, self.E)
+        uvs, _ = project(v_p[:, self.v_cover], *self.cams(s, e))
         return torch.cdist(self.cover[s:e, p].reshape(-1, self.opt.n_cover, 2),
                            uvs.reshape(-1, self.opt.n_vsub, 2)).min(-1).values
 
@@ -126,7 +133,7 @@ class SequenceFit:
         f_cov = torch.zeros(n, P, V, device=self.dev)
         for s, e in self.chunks:
             _, v = self.decode(s, e)
-            uv, z = self.project_inside_vertices(v)
+            uv, z = self.project_inside_vertices(v, s, e)
             exc = self.occlusion_excuse(s, e, uv, z)
             din = torch.stack([sample_dt(self.dt[s:e, p], uv[:, p]) for p in range(P)], 1)
             f_in[s:e] = ((din < 6) | exc).float().mean(-1)
@@ -150,7 +157,7 @@ class SequenceFit:
         j, v = self.decode(lo, e)
         vv = v[s - lo:]                                                              # own frames (b,P,10475,3)
         b = e - s
-        uv, z = self.project_inside_vertices(vv)
+        uv, z = self.project_inside_vertices(vv, s, e)
         exc = occ(s, e, uv, z)
         l_in = 0.
         l_cov = 0.

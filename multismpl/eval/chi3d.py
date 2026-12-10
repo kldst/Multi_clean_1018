@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from multismpl.body.smplx_body import _get_smplx_model, set_smplx_model_root
-from multismpl.eval.common import load_smpl_jreg, load_smplx2smpl, smpl22_metrics
+from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, feedforward_selection, load_smpl_jreg, load_smplx2smpl, smpl22_metrics
 from multismpl.eval.protocols.chi3d import aggregate, pair_metrics, rotmat_to_aa
 from multismpl.eval.protocols.common import PVE_MATCH_THRESH_MM, match_greedy_pve
 from multismpl.paths import PATHS
@@ -42,6 +42,7 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--infer-dir', type=Path, default=None, help='--kind fit: the inference folder (sequence names, frames)')
     ap.add_argument('--dataset-root', type=Path, default=None)
+    ap.add_argument('--select', choices=FF_SELECT, default='top2nms', help=FF_SELECT_HELP)
     ap.add_argument('--gate-mm', type=float, default=PVE_MATCH_THRESH_MM, help='PVE matching gate (test.py: 500); inf = no gate')
     opt = ap.parse_args()
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -60,8 +61,10 @@ def main():
         d = dict(np.load(f))
         info = d if opt.kind == 'infer' else dict(np.load((opt.infer_dir or opt.pred_dir) / f.name))
         name, frames = str(info['sequence']), info['frames']
-        pose, beta = d['pose'], d['beta']
-        pelvis = d['trans'] if opt.kind == 'infer' else d['anchor']
+        if opt.kind == 'infer':
+            pose, beta, pelvis = feedforward_selection(d, opt.select, stored_is_top2nms=True)
+        else:
+            pose, beta, pelvis = d['pose'], d['beta'], d['anchor']
         gt, gt_pose72, R, T = load_gt(seqroot, name)
         n_people = gt['betas'].shape[0]
         n = min(len(pose), len(frames))
@@ -96,7 +99,7 @@ def main():
     summ.update(sequences=len(rows), gt_person_frames=g, matched_person_frames=m, false_positives=fpt,
                 recall=100 * m / g if g else 0, precision=100 * m / (m + fpt) if m + fpt else 0)
     opt.out.parent.mkdir(parents=True, exist_ok=True)
-    opt.out.write_text(json.dumps({'kind': opt.kind, 'pred_dir': str(opt.pred_dir), 'summary': summ, 'per_sequence': rows}, indent=1))
+    opt.out.write_text(json.dumps({'kind': opt.kind, 'pred_dir': str(opt.pred_dir), **({'select': opt.select} if opt.kind == 'infer' else {}), 'summary': summ, 'per_sequence': rows}, indent=1))
     print('== ' + ' '.join(f'{k[:-3]}={summ[k]:.2f}' for k in KEYS) + f' recall={summ["recall"]:.2f}% ({m}/{g}) seqs={len(rows)}', flush=True)
 
 

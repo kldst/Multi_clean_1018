@@ -25,7 +25,7 @@ docs/），這份是內部開發筆記。已搬「推論 → 追蹤 + TTO → �
 | `multismpl/body/` | `smplx_body.py`（SMPL-X decode）、`numerics.py`、`body_model.py`（decode_anchor、gauge→world、body_up） | `training/smpl_body.py`、`optimize_clean/body_model.py` |
 | `multismpl/data/` | `base_dataset.py`（process_one_image）、`dataset_util.py`、`harmony4d.py`、`landmark_mask_gt.py` | `training/data/` 原樣 |
 | `multismpl/inference/` | `network.py`、`video.py`、`mamma.py`、`chi3d.py`、`harmony4d.py` | `optimize_clean/infer_*.py` |
-| `multismpl/tto/` | `silhouette.py`、`triangulation.py`、`tracking.py`、`fit.py`、`run.py` | `optimize_clean/` |
+| `multismpl/tto/` | `silhouette.py`、`triangulation.py`、`tracking.py`、`fit.py`、`run.py`；`online.py`（逐幀、不用相機的追蹤） | `optimize_clean/`；`online.py` 由 `bench/jct_notri/online_r.py` 搬來 |
 | `multismpl/eval/` | `mamma.py`（dance / singles）、`chi3d.py`、`harmony4d.py`、`common.py` | `optimize_clean/evaluate_*.py` |
 | `multismpl/eval/protocols/` | `common.py`（top2_nms3d、Umeyama、greedy PVE）、`mamma.py`、`chi3d.py`、`harmony4d.py` | 官方 evaluator 抽出（eval_mamma_dance_comparison / eval_mamma_singles / eval_chi3d / eval_rich_nano） |
 | `configs/model_nano4.yaml` | 釋出模型的架構參數 | `training/config/mamma_harmony4d_mask_dpt.yaml` 的 model 區塊 |
@@ -39,6 +39,7 @@ docs/），這份是內部開發筆記。已搬「推論 → 追蹤 + TTO → �
 | `test_geometry.py` | 投影、Geman-McClure 飽和、畫面外距離、深度圖取最近 |
 | `test_triangulation.py` | DLT、200 px 離群 view 會被剔除、30 px 正常雜訊不剔除、mask 圓盤三角化 |
 | `test_tracking.py` | slot 對調被修回、單人 identity、假候選（無 mask）不會被選 |
+| `test_online.py` | 逐幀追蹤：排序對調不換人、鬼影不選、深度跳一幀被藏起來不換人、持續偏移 5 幀後重新相信 |
 | `test_metrics.py` | Umeyama、相同 mesh = 0、平移 / 旋轉不變性、top2_nms3d、500 mm 門檻、recall |
 | `test_tto_regression.py` | 合成 SMPL-X 場景 4 相機、起點偏 34 cm → TTO 拉回 < 5 cm；與 `tests/fixtures/tto_synthetic_expected.npz` 比對（需要 SMPL-X，沒有就 skip） |
 
@@ -80,7 +81,9 @@ docs/），這份是內部開發筆記。已搬「推論 → 追蹤 + TTO → �
   MAMMA + Harmony4D 的設定（8 view、隨機取 view、aggregator 凍結）。改的地方：`_target_` 換成 `multismpl.*`、路徑換本機、
   model 區塊換成 `MultiSMPL` 參數、初始權重改成 `init_checkpoint`（預設 VGGT-1B `model.pt`；原本的
   `mamma_harmony4d_concat_mask_dpt_temporal_rel/ckpts/checkpoint_5.pt` 在這台找不到）。
-  **注意**：這份 config 不一定就是訓練出 ckpt19 的那份（ckpt19 的資料夾名 `nano4_4v` 暗示 4 view）。
+  **注意**：這份 config 不一定就是訓練出 ckpt19 的那份。使用者確認（2026-10-28）ckpt19 是 **4 view** 訓練、mask head 的
+  DPT trunk 由 VGGT depth head 初始化；checkpoint 的 optimizer state 顯示 aggregator 凍結、camera head 有訓練
+  （20 epochs、42,620 steps、45.8 h）。
 - 程式來源：研究 repo **目前**（10 月）的訓練程式，搬進 `multismpl/train/`（trainer、loss*、smpl_matching、temporal、
   utils/）和 `multismpl/data/`（dynamic_dataloader、composed_dataset、sys_smpl_multi、augmentation、worker_fn、
   track_util、assets/）。只改 import，另外拿掉：
@@ -92,6 +95,8 @@ docs/），這份是內部開發筆記。已搬「推論 → 追蹤 + TTO → �
 - `MultiSMPL.forward` 補上訓練要的輸出：`pose_enc_list`（camera loss）、eval 模式回傳 `images`；`use_temporal_smpl_head = True`。
 - `multismpl/data/assets/`（verts_512.pkl、smplx_512_body_parts.json）是 MAMMA 衍生資產，只有 landmark head 用（此 config 關閉），已 git-ignore。
 - temporal head 的 mean-params（`tram/data/smpl/smpl_mean_params.npz`）新舊 repo 都不存在 → 兩邊都用 0 初始化，行為相同。
+- 2026-11-04 使用者要求：時序損失的局部姿態與骨盆位移**預設對齊 GT 運動**（`pose_use_gt_motion` / `mesh_translate_use_gt_motion`
+  = true，config 與 `loss_smpl.py` 預設都改了）；原本是把預測自己的加速度推向 0。論文 3.3.3 已改成對齊 GT 的寫法。
 
 ## 追蹤統一（2026-10-23）
 
@@ -106,7 +111,7 @@ docs/），這份是內部開發筆記。已搬「推論 → 追蹤 + TTO → �
 - 新數字：`outputs/unified/{dance,singles,harmony4d}`（CHI3D 不在這台）。Harmony4D 只重跑 JCT + TTO（推論沿用
   `outputs/harmony4d_bothvis/infer`）。
 - 2026-10-23 使用者要求：README / RESULTS 的 Harmony4D 改成 both-visible 視角的數字（`outputs/harmony4d_bothvis`，
-  視角由 GT 挑「兩人都在畫面內」，`multismpl.inference.harmony4d_views`），文件中不說明挑法，只寫「每序列一組固定 4 視角、
+  視角由 GT 挑「兩人都在畫面內」，`multismpl.inference.harmony4d select-views`），文件中不說明挑法，只寫「每序列一組固定 4 視角、
   所有方法相同」。舊的官方隨機視角數字：network 66.35 / 44.79，TTO 59.56 / 39.75（H36M-14）。
 
 ## JCT 定案（2026-10-24）
@@ -149,3 +154,37 @@ H36M-14 38.92 / 26.91）。之前沒開極線約束的舊數字 37.99 / 30.72。
 2. demo（取代 186 KB 的 `demo_gradio_smpl_multi.py`）。
 3. E 組跨腳微調、3DHP、BEDLAM。
 4. LICENSE（未決定）；發布前跑 secret scan；checkpoint 上 Hugging Face（原始 VGGT-1B 權重非商用）。
+
+## Feed-forward 評分統一成 top-2 + NMS（2026-11-24）
+
+使用者要求：只評模型輸出（`--kind infer`）時，**所有資料集**每幀取存在機率前 2 名 + 3D NMS（0.25 m），每個 GT 配到最近的預測
+（和 MV4DHMR「先選固定人數再最近配對」相同）；有 TTO 時維持原本的推論選取與 JCT 預設（singles 仍是 `--select track`、
+Harmony4D 推論仍是無 NMS 的 top-2，這些只影響 JCT 的候選池）。
+- `multismpl/eval/common.py` `feedforward_selection`：有 `all_pose/all_beta/all_presence/all_trans` 就重選 top-2 + NMS；
+  否則只在能證明存的選取就是 top-2 + NMS 時才用（CHI3D 推論本來就是 `top2_nms3d`）；不行就報錯。三支 eval 都加了
+  `--select top2nms|stored`（預設 top2nms），輸出 json 記錄 `select`。
+- `inference/harmony4d.py` 現在也存 `all_pose / all_beta`；舊的 `outputs/harmony4d_bothvis/infer` 沒存，只能 `--select stored`。
+- 數字（outputs/ff_top2nms/）：dance 54.84、CHI3D 57.82 不變；singles 61.13 → 61.69 / 43.60（只有 1 個 GT，取較近的一個）；
+  Harmony4D 用 `outputs/harmony4d_bothvis_nms/infer` 56.72 → 56.91 / 39.26。TTO 列全部不變。README / RESULTS 已更新。
+- 新測試 `tests/test_feedforward_selection.py`（這台的 env 目前都沒裝 pytest，邏輯已手動跑過）。
+
+## 八視角 checkpoint（2026-12-03）
+
+`model_weight/8view/checkpoint_7.pt`（8 view 訓練、7 epochs）的人體解碼器是舊版**單幀**結構（`pos_embedding` + PreNorm
+self / cross / FF，無 RoPE、無時間偏差），其餘參數與 ckpt19 同名同形。`load_model` 看到 `decoder.transformer.pos_embedding`
+就自動換成 `multismpl/model/heads/pose_transformer_static.py`（strict load 通過）。它逐幀獨立，推論加 `--temporal-frames 1` 省時間。
+`scripts/run_benchmark.sh` 新增 `VIEWS=` 與 `INFER_ARGS=`。Dance 8 視角（IOI_01/03/05/07/09/11/13/15）的排程：
+`bench/dance_8view/run_queue.sh`（tmux `dance8`）。checkpoint_19 已搬到 `model_weight/4view/`，paths.yaml 已改。
+
+## 逐幀、不用相機的追蹤（2026-12-08）
+
+使用者要求：top-k 表現不好、又不能用相機 / 離線 JCT / TTO 時，可以用的逐幀追蹤（研究時叫 R_trust，`bench/jct_notri/online_r.py`）。
+- `python -m multismpl.tto.online --infer <infer> --out <dir> [--people P] [--start/--end] [--gauge]`，輸出鍵同 `tto.run`
+  （多 `hidden`、`choice`、`ms_per_frame`），各 eval `--kind fit` 直接讀。說明文件 `docs/ONLINE_TRACKING.md`，README Run 段有一小節。
+- 位置只用網路骨盆（相機 0 外參只在輸出時轉世界座標，剛體不影響距離）；不三角化、不用 K。
+- 公式：c = min(‖x−x̂‖, 0.35)/0.1 + 4(1−IoU) − log r′；距離 ≤ g_k 或 IoU ≥ 0.5 才可配；只靠剪影配上 → 不畫、x̂ 不動；
+  連續 5 幀位置一致 → 重新相信；非遞移分組；第二輪讓同組的第二人被接走。
+- 驗證：lego、ED305 60–871、Dance 18 條、Harmony4D 39 條，共 59 個檔與 bench 版逐位元相同。
+- repo 評分：Dance 54.84 / 39.32（= top-2 NMS）；Harmony4D SMPL-22 56.26 / 39.15（top-2 NMS 56.91 / 39.26），H36M-14 62.69。
+- 已知限制：一開始就鎖到鬼影 / 旁觀者不會修（只有 P 條軌跡）。
+- 注意：docs/RESULTS.md 的 Dance network 列寫 54.94 / 39.28，但 outputs/ff_top2nms/dance.json 是 54.84 / 39.32（沒改，待確認）。

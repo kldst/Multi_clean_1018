@@ -29,10 +29,12 @@ def image_preprocessor():
 
 class CachedTemporalHead:
     """Causal T = 3 evaluation contract: the aggregator runs on the current frame only, its last-layer tokens are
-    cached, and the temporal SMPL head sees [t-2, t-1, t] (the first frames repeat the oldest available)."""
+    cached, and the temporal SMPL head sees [t-2, t-1, t] (the first frames repeat the oldest available).
+    meta's temporal_num_frames sets the window length (T = 1: the head sees the current frame only)."""
 
     def __init__(self, model, meta):
         self.model, self.meta = model, meta
+        self.T = int(meta['temporal_num_frames'].item())
         self.history = []
 
     def reset(self):
@@ -45,11 +47,11 @@ class CachedTemporalHead:
             tokens, patch, _ = self.model.aggregator(images.unsqueeze(0))
             current = tokens[-1]
             h = self.history
-            window = [h[0] if h else current] * (2 - len(h)) + h + [current]
+            window = [h[0] if h else current] * (self.T - 1 - len(h)) + h + [current]
             with torch.autocast(dev_type, enabled=False):
                 pred = self.model.smpl_multi_query_trans_rot_head([torch.cat(window, dim=0)], patch_start_idx=patch,
                                                                   smpl_inputs=self.meta)
-            self.history = (h + [current.detach()])[-2:]
+            self.history = (h + [current.detach()])[-(self.T - 1):] if self.T > 1 else []
         return pred, tokens, patch
 
 
