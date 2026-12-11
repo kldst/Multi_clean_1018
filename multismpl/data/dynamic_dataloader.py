@@ -36,6 +36,7 @@ class DynamicTorchDataset(ABC):
         max_frames_per_gpu: Optional[int] = None,
         view_group_step_shares: Optional[dict] = None,
         steps_per_epoch: Optional[int] = None,
+        source_pure_batches: bool = False,
     ) -> None:
         """
         dataset_weights: optional per-source share, one entry per dataset in the
@@ -57,6 +58,14 @@ class DynamicTorchDataset(ABC):
             runs all its clips once per epoch.
         steps_per_epoch: with ``view_group_step_shares``, steps per epoch per
             rank. Defaults to the most steps for which no clip is drawn twice.
+            With ``source_pure_batches``, steps per epoch (see
+            ``SourceWeightedBatchSampler``).
+        source_pure_batches: with ``dataset_weights``, draw every batch from a
+            single source at that source's native aspect ratio
+            (``SourceWeightedBatchSampler``). Required when sources have
+            different fixed image shapes (518x518 and 378x518 compose caches).
+            ``dataset_weights`` entries may then be null = share the rest in
+            proportion to clip counts.
         """
         self.dataset_config = dataset
         self.common_config = common_config
@@ -112,6 +121,28 @@ class DynamicTorchDataset(ABC):
                     "ViewGroupedBatchSampler: %d-view group (sources %s): %d clips, "
                     "batch size %d, %d batches/epoch per rank (%.1f%% of steps)",
                     views, sources, clips, batch_size, batches, 100.0 * batches / total,
+                )
+            return
+
+        if source_pure_batches:
+            if dataset_weights is None:
+                raise ValueError("source_pure_batches needs dataset_weights (null entries = auto)")
+            self.sampler = self.batch_sampler = SourceWeightedBatchSampler(
+                self.dataset,
+                weights=list(dataset_weights),
+                image_num_range=self.image_num_range,
+                aspect_ratio_range=self.aspect_ratio_range,
+                max_img_per_gpu=max_img_per_gpu,
+                temporal_multiplier=temporal_multiplier,
+                shuffle=shuffle,
+                seed=seed,
+                steps_per_epoch=steps_per_epoch,
+            )
+            for src, share, steps, drawn, available, aspect in self.sampler.composition():
+                logging.info(
+                    "SourceWeightedBatchSampler: source %d (aspect %s): %.1f%% of steps, %d steps, "
+                    "%d of %d clips per epoch",
+                    src, aspect, 100 * share, steps, drawn, available,
                 )
             return
 
@@ -583,3 +614,143 @@ class ViewGroupedBatchSampler(Sampler):
 
     def __len__(self):
         return int(sum(g["num_batches"] for g in self.groups))
+
+
+class SourceWeightedBatchSampler(Sampler):
+    """
+    Weighted source mix where every batch comes from ONE source.
+
+    Needed when sources have different fixed image shapes (a 518x518 compose
+    cache next to a 378x518 one): images of different shapes cannot be
+    stacked, so a batch must not mix them, and an offline-cropped cache cannot
+    be resized to whatever aspect ratio a random sampler asks for. Each source
+    is therefore asked for its own ``native_aspect_ratio`` (set by
+    ``SysSMPLMultiDataset`` from ``compose_aspect_ratio``); a source without
+    one gets an aspect ratio drawn from ``aspect_ratio_range``.
+
+    ``weights`` sets each source's share of the steps. An entry may be None
+    ("auto"): auto sources split whatever share the fixed entries leave, in
+    proportion to their clip counts -- so a source that is still growing keeps
+    its natural share without editing the config. Batch size per source is
+    ``max_img_per_gpu // (views * T)`` clips, the same for every source when
+    they share ``img_nums``, so a source's share of steps is also its share of
+    clips.
+
+    Epoch length: ``steps_per_epoch`` if given; otherwise, with auto sources,
+    the number of steps in which the auto sources see each of their clips
+    about once; otherwise one pass over the concatenation.
+
+    The source order is a largest-deficit interleave (every prefix within one
+    step of the target mix) from a seed shared by all ranks, so at each step
+    every rank draws from the same source -- same image shape on every rank --
+    while the clips themselves are dealt round-robin from a per-epoch
+    permutation of that source (re-permuted only once a source is exhausted).
+    """
+
+    def __init__(self, dataset, weights, image_num_range, aspect_ratio_range,
+                 max_img_per_gpu=48, temporal_multiplier=1, shuffle=True, seed=42,
+                 steps_per_epoch: Optional[int] = None,
+                 num_replicas: Optional[int] = None, rank: Optional[int] = None):
+        if num_replicas is None:
+            num_replicas = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        if rank is None:
+            rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        self.shuffle = bool(shuffle)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.aspect_ratio_range = aspect_ratio_range
+
+        lo, hi = int(image_num_range[0]), int(image_num_range[1])
+        if lo != hi:
+            raise ValueError(f"SourceWeightedBatchSampler needs a fixed img_nums, got {list(image_num_range)}")
+        self.views = lo
+        T = max(1, int(temporal_multiplier))
+        self.batch_size = max(1, int(max_img_per_gpu) // (self.views * T))
+
+        concat = getattr(dataset, "base_dataset", dataset)
+        sizes = np.diff([0] + list(concat.cumulative_sizes)).astype(np.int64)
+        if len(weights) != len(sizes):
+            raise ValueError(f"dataset_weights has {len(weights)} entries for {len(sizes)} datasets")
+        auto = np.asarray([w is None or str(w).lower() == "auto" for w in weights])
+        fixed = np.asarray([0.0 if a else float(w) for w, a in zip(weights, auto)], dtype=np.float64)
+        if (fixed < 0).any():
+            raise ValueError(f"dataset_weights must be non-negative, got {list(weights)}")
+        if auto.any():
+            if fixed.sum() >= 1.0:
+                raise ValueError(f"fixed dataset_weights sum to {fixed.sum()} >= 1, nothing left for auto sources")
+            share = fixed.copy()
+            share[auto] = (1.0 - fixed.sum()) * sizes[auto] / max(sizes[auto].sum(), 1)
+        else:
+            if fixed.sum() <= 0:
+                raise ValueError("dataset_weights are all zero")
+            share = fixed / fixed.sum()
+        if ((share > 0) & (sizes < self.batch_size * self.num_replicas)).any():
+            raise ValueError(f"a weighted source holds fewer clips than one global batch: sizes={list(sizes)}")
+        self.sizes = sizes
+        self.offsets = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+        self.share = share
+        self.aspects = [getattr(d, "native_aspect_ratio", None) for d in concat.datasets]
+
+        global_batch = self.batch_size * self.num_replicas
+        if steps_per_epoch is not None:
+            steps = int(steps_per_epoch)
+        elif auto.any():
+            steps = int(sizes[auto].sum() / share[auto].sum() // global_batch)
+        else:
+            steps = int(sizes.sum() // global_batch)
+        if steps < 1:
+            raise ValueError("an epoch must hold at least one step")
+        self.steps = steps
+        raw = share * steps
+        quota = np.floor(raw).astype(np.int64)
+        quota[np.argsort(-(raw - quota), kind="stable")[: steps - int(quota.sum())]] += 1
+        self.quota = quota
+
+    def composition(self):
+        """(source, share, steps, clips drawn, clips available, aspect ratio) per source."""
+        gb = self.batch_size * self.num_replicas
+        return [(i, float(self.share[i]), int(q), int(q) * gb, int(n), self.aspects[i])
+                for i, (q, n) in enumerate(zip(self.quota, self.sizes))]
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def _source_order(self):
+        share = self.quota / max(self.steps, 1)
+        taken = np.zeros_like(self.quota)
+        order = np.empty(self.steps, dtype=np.int64)
+        for t in range(self.steps):
+            deficit = (t + 1) * share - taken
+            deficit[taken >= self.quota] = -np.inf
+            order[t] = int(np.argmax(deficit))
+            taken[order[t]] += 1
+        return order
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+        R, bs = self.num_replicas, self.batch_size
+        streams = []
+        for src, q in enumerate(self.quota):
+            need = int(q) * bs * R
+            n = int(self.sizes[src])
+            if need == 0:
+                streams.append(np.zeros(0, dtype=np.int64))
+                continue
+            reps = -(-need // n)
+            idx = np.concatenate([rng.permutation(n) if self.shuffle else np.arange(n) for _ in range(reps)])[:need]
+            streams.append(self.offsets[src] + idx)
+        cursors = [0] * len(streams)
+        lo, hi = self.aspect_ratio_range
+        for src in self._source_order():
+            start = cursors[src]
+            cursors[src] += bs * R
+            chunk = streams[src][start:start + bs * R][self.rank::R]
+            aspect = self.aspects[src]
+            if aspect is None:
+                aspect = round(float(rng.uniform(lo, hi)), 2)
+            yield [(int(i), self.views, float(aspect)) for i in chunk]
+
+    def __len__(self):
+        return self.steps

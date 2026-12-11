@@ -188,3 +188,38 @@ self / cross / FF，無 RoPE、無時間偏差），其餘參數與 ckpt19 同�
 - repo 評分：Dance 54.84 / 39.32（= top-2 NMS）；Harmony4D SMPL-22 56.26 / 39.15（top-2 NMS 56.91 / 39.26），H36M-14 62.69。
 - 已知限制：一開始就鎖到鬼影 / 旁觀者不會修（只有 P 條軌跡）。
 - 注意：docs/RESULTS.md 的 Dance network 列寫 54.94 / 39.28，但 outputs/ff_top2nms/dance.json 是 54.84 / 39.32（沒改，待確認）。
+
+## 三來源聯合訓練（2026-12-11）
+
+使用者要求：mamma_compose（518²）+ mamma_compose_518x378（378×518，12-10 補下載的缺漏 seq）+ mamma_harmony4d_compose
+聯合訓練，Harmony4D 佔比要少。config `configs/train/train_mamma_joint.yaml`（由 train_mamma_harmony4d.yaml 複製）。
+- `SysSMPLMultiDataset(compose_aspect_ratio=...)`：compose cache 是離線裁好的，不能再 resize；manifest 的 target_shape 必須
+  = `get_target_shape(compose_aspect_ratio)`（0.73 → 378×518），並暴露 `native_aspect_ratio` / `native_shape`。預設 1.0，舊 config 行為不變。
+- `SourceWeightedBatchSampler`（`dynamic_dataloader.py`，config `source_pure_batches: true` + `dataset_weights`）：每個 batch
+  只來自一個來源、用該來源的 native aspect（不同形狀不能 stack）；`dataset_weights` 可寫 null = 剩下的比例依 clip 數分；
+  各 rank 每步同一來源。預設 `[null, null, 0.15]`、Harmony4D `temporal_clip_stride: 5`。測試 `tests/test_source_weighted_sampler.py`。
+- 資料事實：Harmony4D compose 是**逐幀**（169 seq、61,588 幀、frame id 連續），不是每 5 幀；舊 config（concat + 全域 shuffle、
+  stride 3）下 Harmony4D 會佔 ~47% 的 clip。三個 cache 每幀都剛好 8 view（< 8 的幀被 min_num_images 濾掉），8-view 訓練時
+  「隨機取 view」= 全部 view，沒有「覆蓋所有人」的選 view 邏輯（`_get_single_frame_data` 是 random permutation）。
+- 驗證（CPU，scratchpad `joint/check_data.py`、`check_loss.py`）：GT SMPL-X mesh 投影 vs GT mask IoU 中位數 518² 0.881、
+  378 0.883、H4D 0.758；loader 的 joints2d 與自己投影差 < 1e-3 px。
+- `scripts/measure_train_vram.py`：frozen / unfrozen aggregator 一步訓練的 peak 記憶體。2026-12-11 在 GPU 3（RTX PRO 6000 96 GB，
+  bf16、AdamW、T=3、V=8、checkpointing 開）量到 peak_alloc（GB）：frozen 518² 1/2/5 clip = 19.4 / 32.0 / 69.7，378 = 16.5 / 25.3 / 52.9；
+  unfrozen 518² 1/2/3 clip = 37.1 / 58.9 / 80.8（reserved 85.5），4、5 clip OOM；378 1/2/3 = 31.2 / 47.2 / 63.2。
+  → unfrozen 在 96 GB 上 max_img_per_gpu 最多 72（3 clip，被 518² 卡住），48 較保險。原 config 的 120（5 clip）frozen 就要 ~74 GB。
+- 2026-12-11 使用者要求：`loss.smpl.joints2d_direct_gt_camera`（預設 false）：GT 相機的 2D 投影直接用 batch 的 K/E，不經 FoV
+  pose encoding（它把主點放在影像中心，實際主點偏 0.5–0.9 px → use_gt 時 joints2d 下限 0.0069/0.0093/0.0077；開啟後
+  0.0025/0.0034/0.0011，剩下的是 track_offset 半像素慣例）。只影響 joints2d 投影，camera loss / camera head 不變（joints2d 本來就 detach pose_enc）。
+- **已修（2026-12-11 使用者同意）**：`loss_smpl.py` joints2d 原本對「加總」（除以關節數之前）呼叫 `check_and_fix_inf_nan`，
+  其 `hard_max=100` 把加總夾在 100 → 正常 batch（5 clip 加總 ~470）loss = 100/N、梯度 0，2D loss 等於沒在訓練。
+  研究 repo 從 initial commit 7ce70e8 就是這樣，ckpt19 訓練時也大多被夾住。現在改成先除再檢查。**用這版 loss 訓練出來的
+  模型和 ckpt19 的 recipe 不同（2D loss 真的有作用了）。**
+- `SysSMPLMultiDataset(view_selection="visible_people", view_visible_min_joints=12)`：取 view 時依「GT 24 關節至少 12 個投影在
+  影像內的人數」（clip 取 T 幀最小）分層、層內隨機。300 clip、8 取 4 的比較（平均每 view 在畫面內的人比例 / 4 view 全員都在的 clip）：
+  MAMMA 518² random 0.753 / 6% → 0.889 / 31%；378 0.909 / 47% → 0.980 / 81%；H4D 0.973 / 84% → 1.0 / 100%。
+  GT 關節每幀解一次後快取（`_frame_joints_world`，上限 5 萬幀）。
+- `configs/train/train_mamma_joint_4v_ft.yaml`：ckpt19 起始（model only、strict）、4 view、aggregator 不凍結、visible_people、
+  `joints2d_direct_gt_camera: true`、`joints2d_max_norm: 3.0`、aggregator lr 2e-6（heads 2e-5）、warmup 2%、max_img_per_gpu 60
+  （5 clip；4-view unfrozen 實測 518² 4 clip 65.4 GB、6 clip 91.3 GB）、10 epoch、每 epoch 存（~14 GB）、wandb 關、num_workers 3。
+  smoke（幾乎沒 warmup）時 aggregator lr 2e-5 三步內就把 ckpt19 推壞（camera 0.002 → 0.47），改 2e-6 + 2D gate 後 30 步穩定。
+- `multismpl.train.launch` 可接 hydra override：`--config X max_epochs=1 limit_train_batches=10`。

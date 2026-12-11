@@ -7,6 +7,7 @@
 
   python -m multismpl.train.launch --config train_mamma_harmony4d          # configs/train/<name>.yaml
   torchrun --nproc_per_node N -m multismpl.train.launch --config ...      # multi-GPU (DDP)
+  python -m multismpl.train.launch --config ... max_epochs=1 limit_train_batches=10   # hydra overrides
 """
 import argparse
 
@@ -23,10 +24,11 @@ CONFIG_DIR = REPO / 'configs' / 'train'
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--config', type=str, default='train_mamma_harmony4d', help='config name in configs/train (no .yaml)')
+    parser.add_argument('overrides', nargs='*', help='hydra overrides, e.g. max_epochs=1')
     args = parser.parse_args()
 
     with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
-        cfg = compose(config_name=args.config)
+        cfg = compose(config_name=args.config, overrides=args.overrides)
 
     print('torch:', torch.__version__, '| cuda:', torch.version.cuda, '| available:', torch.cuda.is_available())
     if torch.cuda.is_available():

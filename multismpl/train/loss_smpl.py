@@ -539,6 +539,13 @@ def compute_smpl_loss(
     # Standalone: use the GT (cam0-normalized) camera ONLY for the joints2d
     # reprojection loss, WITHOUT the full use_gt swap of pose/beta/trans/mesh_translate.
     joints2d_use_gt_camera: bool = False,
+    # With the GT camera above: project with the batch's own K / E instead of
+    # round-tripping them through the pose encoding. absT_quaR_FoV keeps only the
+    # FoV, so the decoded K has its principal point at the image centre; the
+    # compose caches' true principal point is 0.5-0.9 px off-centre, which left a
+    # ~1 px floor in loss_smpl_joints2d even for a perfect prediction. Only the
+    # 2D projection changes; the camera loss and camera head are unaffected.
+    joints2d_direct_gt_camera: bool = False,
     normalize_cam: bool = True,
     use_hungarian: bool = False,
     hungarian_cost_pose_weight: float = 1.0,
@@ -1168,20 +1175,30 @@ def compute_smpl_loss(
             # is set (which ONLY swaps the camera here -- pose/beta/trans/mesh_translate
             # stay the model's predictions, so joints3d/vertices/mesh_translate still
             # supervise the model normally).
-            if use_gt or joints2d_use_gt_camera:
-                gt_extrinsics = batch['extrinsics'].float()
-                gt_intrinsics = batch['intrinsics'].float()
-                gt_pose_encoding = extri_intri_to_pose_encoding(
-                    gt_extrinsics, gt_intrinsics, image_hw, pose_encoding_type=pose_encoding_type
+            use_gt_camera_2d = bool(use_gt or joints2d_use_gt_camera)
+            if joints2d_direct_gt_camera and not use_gt_camera_2d:
+                raise ValueError(
+                    "joints2d_direct_gt_camera needs joints2d_use_gt_camera (or use_gt): "
+                    "a predicted camera exists only as a pose encoding."
                 )
-                pred_pose_enc = gt_pose_encoding
+            if use_gt_camera_2d and joints2d_direct_gt_camera:
+                pred_extr = batch['extrinsics'].float()
+                pred_intr = batch['intrinsics'].float()
+            else:
+                if use_gt_camera_2d:
+                    gt_extrinsics = batch['extrinsics'].float()
+                    gt_intrinsics = batch['intrinsics'].float()
+                    gt_pose_encoding = extri_intri_to_pose_encoding(
+                        gt_extrinsics, gt_intrinsics, image_hw, pose_encoding_type=pose_encoding_type
+                    )
+                    pred_pose_enc = gt_pose_encoding
 
-            pred_extr, pred_intr = pose_encoding_to_extri_intri(
-                pred_pose_enc.float(),
-                image_size_hw=image_hw,
-                pose_encoding_type=pose_encoding_type,
-                build_intrinsics=True,
-            )
+                pred_extr, pred_intr = pose_encoding_to_extri_intri(
+                    pred_pose_enc.float(),
+                    image_size_hw=image_hw,
+                    pose_encoding_type=pose_encoding_type,
+                    build_intrinsics=True,
+                )
 
         B, S = pred_pose_enc.shape[:2]
         if pred_joints_norm.dim() == 4:
@@ -1307,8 +1324,12 @@ def compute_smpl_loss(
             )[:body_joint_count].view(1, 1, body_joint_count)
             weighted_valid = valid_f * joints2d_joint_weights
             loss_joints2d = (diff * weighted_valid).sum()
-            loss_joints2d = check_and_fix_inf_nan(loss_joints2d, "loss_joints2d")
             loss_joints2d = loss_joints2d / weighted_valid.sum().clamp(min=1.0)
+            # Guard the MEAN, not the sum: check_and_fix_inf_nan clamps to
+            # hard_max=100, and a normal batch's summed L1 (thousands of joints)
+            # is far above 100, so clamping the sum made this loss a constant
+            # 100 / N with zero gradient (inherited from the research repo).
+            loss_joints2d = check_and_fix_inf_nan(loss_joints2d, "loss_joints2d")
 
     #* Vertices loss (SMPL space; mirrors TRAM behavior)
     if weight_vertices > 0.0:

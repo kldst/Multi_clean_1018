@@ -100,8 +100,32 @@ class SysSMPLMultiDataset(BaseDataset):
         # to max_num_people -- truncation leaves visible people unlabelled.
         # None keeps every frame.
         max_visible_people: Optional[int] = None,
+        # Aspect ratio (height / width) the compose cache was written at. The
+        # cache is already cropped and resized offline, so the loader cannot
+        # change its shape: 1.0 = 518x518, 0.73 = 378x518 (H x W, the
+        # ``--target-height 378`` caches). Manifests must match
+        # get_target_shape(compose_aspect_ratio), and every batch drawn from
+        # this source must request this aspect ratio (SourceWeightedBatchSampler
+        # reads ``native_aspect_ratio`` for that).
+        compose_aspect_ratio: float = 1.0,
+        # How training picks img_per_seq of a frame's views (ignored when
+        # fixed_view_sampling): "random" = uniform permutation (original);
+        # "visible_people" = prefer views in which more GT people are in the
+        # image. A person counts as in a view when at least
+        # view_visible_min_joints of its 24 GT joints project inside the image
+        # (in front of the camera); for a clip the per-view count is the minimum
+        # over its T frames. Views are taken tier by tier from the highest count,
+        # shuffled within a tier, so a clip still sees varying view sets.
+        view_selection: str = "random",
+        view_visible_min_joints: int = 12,
     ):
         super().__init__(common_conf=common_conf)
+        self.compose_aspect_ratio = float(compose_aspect_ratio)
+        if view_selection not in ("random", "visible_people"):
+            raise ValueError(f"view_selection must be 'random' or 'visible_people', got {view_selection!r}")
+        self.view_selection = view_selection
+        self.view_visible_min_joints = int(view_visible_min_joints)
+        self._joints_cache = {}
         # Optional caps to bound the (raw Mamma) build, which cold-reads one pyd
         # per (frame,view). Default None = load everything. Set small (e.g. 1-2
         # sequences) for fast debug / quick-iteration startup on a cold disk.
@@ -216,6 +240,16 @@ class SysSMPLMultiDataset(BaseDataset):
                     f"{self.compose_cache_root / 'compose_complete.json'}. Run the "
                     "converter without --dataset/--sequence/--max-* before training."
                 )
+
+        # Shape the source is fixed to (None = any; the raw loader crops on the fly).
+        self.native_aspect_ratio = (
+            self.compose_aspect_ratio if self.prefer_compose_cache else None
+        )
+        self.native_shape = (
+            tuple(int(x) for x in self.get_target_shape(self.compose_aspect_ratio))
+            if self.prefer_compose_cache
+            else None
+        )
 
         self.data_store = self._build_sequences()
         people_source = (
@@ -413,6 +447,51 @@ class SysSMPLMultiDataset(BaseDataset):
             )
         return joints[:, :24].detach().cpu().numpy().astype(np.float32)
 
+    def _frame_joints_world(self, frame_key, person_count):
+        """GT world joints (person_count, 24, 3) of a frame, decoded once per process."""
+        key = (frame_key, int(person_count))
+        joints = self._joints_cache.get(key)
+        if joints is None:
+            if len(self._joints_cache) > 50000:
+                self._joints_cache.clear()
+            people = self.frame_data_store[frame_key][0]["people"][:person_count]
+            joints = self._decode_raw_mamma_joints_world_batch(people)
+            self._joints_cache[key] = joints
+        return joints
+
+    def _visible_people_per_view(self, frame_key, view_names):
+        """Number of GT people with >= view_visible_min_joints joints in each named view's image."""
+        annos = {str(a["view_name"]): a for a in self.frame_data_store[frame_key]}
+        count = min(annos[view_names[0]]["num_people"], int(self.max_num_people))
+        if count == 0:
+            return np.zeros(len(view_names), dtype=np.int64)
+        joints = self._frame_joints_world(frame_key, count).reshape(-1, 3).astype(np.float64)
+        out = np.zeros(len(view_names), dtype=np.int64)
+        for i, name in enumerate(view_names):
+            anno = annos[name]
+            E = np.asarray(anno["extrinsics"], np.float64)
+            K = np.asarray(anno["intrinsics"], np.float64)
+            cam = joints @ E[:3, :3].T + E[:3, 3]
+            z = cam[:, 2]
+            pix = (cam @ K.T)[:, :2] / np.where(np.abs(z) < 1e-9, 1e-9, z)[:, None]
+            if anno.get("preprocessed_518", False):
+                pix = pix + np.asarray(anno["track_offset"], np.float64)
+                H, W = self.native_shape
+            else:
+                H, W = (int(x) for x in anno.get("original_size", (0, 0)))
+            inside = (z > 0) & (pix[:, 0] >= 0) & (pix[:, 0] < W) & (pix[:, 1] >= 0) & (pix[:, 1] < H)
+            out[i] = int((inside.reshape(count, 24).sum(1) >= self.view_visible_min_joints).sum())
+        return out
+
+    def _order_views_by_visible_people(self, frame_keys, view_names):
+        """view_names reordered: most visible people first (min over frames), random within a tier."""
+        counts = np.min(
+            np.stack([self._visible_people_per_view(k, view_names) for k in frame_keys]), axis=0
+        )
+        tie = np.random.random(len(view_names))
+        order = np.lexsort((tie, -counts))
+        return [view_names[int(i)] for i in order], counts[order]
+
     def _build_sequences(self) -> Dict[str, List[Dict[str, np.ndarray]]]:
         if self.prefer_compose_cache:
             frame_store, sequence_frames = self._build_composed_mamma_sequences()
@@ -444,7 +523,7 @@ class SysSMPLMultiDataset(BaseDataset):
 
         data_store: Dict[str, List[Dict[str, np.ndarray]]] = {}
         sequence_frames = defaultdict(list)
-        expected_shape = tuple(int(x) for x in self.get_target_shape(1.0))
+        expected_shape = self.native_shape
         skipped = defaultdict(int)
 
         for manifest_path in manifest_paths:
@@ -465,7 +544,9 @@ class SysSMPLMultiDataset(BaseDataset):
             if manifest_shape != expected_shape:
                 raise ValueError(
                     f"Compose cache {manifest_path} has target_shape={manifest_shape}, "
-                    f"but this dataloader requires {expected_shape}."
+                    f"but this dataset expects {expected_shape} "
+                    f"(compose_aspect_ratio={self.compose_aspect_ratio}). Set "
+                    "compose_aspect_ratio to the cache's H/W, e.g. 0.73 for 378x518."
                 )
 
             sequence_name = str(
@@ -1025,6 +1106,9 @@ class SysSMPLMultiDataset(BaseDataset):
             )
         if self.fixed_view_sampling:
             selected_view_names = common_views[:requested]
+        elif self.view_selection == "visible_people":
+            ordered, _ = self._order_views_by_visible_people(clip["frame_keys"], common_views)
+            selected_view_names = ordered[:requested]
         else:
             order = np.random.permutation(len(common_views))[:requested]
             selected_view_names = [common_views[int(i)] for i in order]
@@ -1187,6 +1271,11 @@ class SysSMPLMultiDataset(BaseDataset):
                     requested = n_views
                 n_target = requested
                 view_order = list(range(n_views))                     # deterministic
+            elif self.view_selection == "visible_people":
+                n_target = int(img_per_seq)
+                names = [str(a["view_name"]) for a in metadata]
+                ordered, _ = self._order_views_by_visible_people([seq_name], names)
+                view_order = [names.index(n) for n in ordered]        # most-visible first, full cover
             else:
                 n_target = int(img_per_seq)
                 view_order = list(np.random.permutation(n_views))     # random, full cover
@@ -1265,7 +1354,7 @@ class SysSMPLMultiDataset(BaseDataset):
         # World joints are camera-independent: batch-decode each person once per
         # frame, then only run the inexpensive projection for individual views.
         decode_start = time.perf_counter()
-        joints_world_by_person = self._decode_raw_mamma_joints_world_batch(person_anchor)
+        joints_world_by_person = self._frame_joints_world(seq_name, person_count)
         if _profile_timings is not None:
             _profile_timings["smpl_decode"] += time.perf_counter() - decode_start
 
@@ -1407,7 +1496,10 @@ class SysSMPLMultiDataset(BaseDataset):
                 if tuple(image.shape[:2]) != tuple(int(x) for x in target_image_shape):
                     raise ValueError(
                         f"Cached image {image_path} has shape {image.shape[:2]}, but "
-                        f"the requested target is {tuple(target_image_shape)}."
+                        f"the requested target is {tuple(target_image_shape)} "
+                        f"(aspect_ratio={aspect_ratio}). A compose cache cannot be "
+                        "resized: batch it with SourceWeightedBatchSampler, which "
+                        "requests each source's native_aspect_ratio."
                     )
                 if self.emit_dense_geometry:
                     raise ValueError(
