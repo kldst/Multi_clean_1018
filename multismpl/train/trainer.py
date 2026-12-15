@@ -359,6 +359,12 @@ class Trainer:
             self.epoch = checkpoint["prev_epoch"]
         self.steps = checkpoint["steps"] if "steps" in checkpoint else {"train": 0, "val": 0}
         self.ckpt_time_elapsed = checkpoint.get("time_elapsed", 0)
+        # checkpoint_<e>.pt / checkpoint.pt written at the END of epoch e store prev_epoch = e, so a
+        # plain resume trains epoch e a second time (and replays its lr). Opt-in fix for such files:
+        # start at e + 1. Leave it off for mid-epoch checkpoint_step_* files (saved during epoch e).
+        if getattr(self.checkpoint_conf, "resume_completed_epoch", False):
+            self.epoch += 1
+            logging.info(f"resume_completed_epoch: epoch {self.epoch - 1} was finished, continuing at epoch {self.epoch}")
 
         # Load AMP scaler state if available
         if self.optim_conf.amp.enabled and "scaler" in checkpoint:

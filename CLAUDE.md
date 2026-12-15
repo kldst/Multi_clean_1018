@@ -223,3 +223,46 @@ self / cross / FF，無 RoPE、無時間偏差），其餘參數與 ckpt19 同�
   （5 clip；4-view unfrozen 實測 518² 4 clip 65.4 GB、6 clip 91.3 GB）、10 epoch、每 epoch 存（~14 GB）、wandb 關、num_workers 3。
   smoke（幾乎沒 warmup）時 aggregator lr 2e-5 三步內就把 ckpt19 推壞（camera 0.002 → 0.47），改 2e-6 + 2D gate 後 30 步穩定。
 - `multismpl.train.launch` 可接 hydra override：`--config X max_epochs=1 limit_train_batches=10`。
+
+### loss 單位校正（2026-12-11，`scripts/calibrate_loss_units.py`，GT 加已知誤差丟進真的 compute_smpl_loss）
+- 這份 config `scale_by_extrinsics: false` → avg_scale=1，3D 各項單位就是**公尺**（不是除以相機距離）。
+- mesh_translate / vertices（純平移）：loss ≈ 0.005 × 平移誤差(cm)（每座標平均絕對誤差）；10 cm → 0.050。
+- joints3d（骨盆對齊）：loss × ~2000 ≈ MPJPE(mm)；0.032 ≈ 65 mm。
+- joints2d：loss × 259 = 像素 L1（x+y 相加），歐氏 ≈ L1/1.27；0.05 ≈ 13 px L1 ≈ 10 px。
+- pose 項（final + init 兩項）：每關節隨機轉 5°/10°/15°/20° → 0.029/0.117/0.261/0.462；0.20 ≈ 13°。
+- 情境（三來源差不多）：body7°+root3°+3cm → loss_smpl ≈ 0.22（MPJPE ~53 mm）；body10°+root5°+5cm → 0.36（~76 mm）；body15°+root8°+10cm → 0.68（~114 mm）。presence/mask 在校正裡是完美的，實際約再加 0.03–0.05。
+
+## 困難樣本加權（2026-12-12）
+
+使用者要求：batch 內 loss 越大的人權重越大（取代固定比例的跨腳平衡取樣，那個在 E2/E3 會傷到其他姿勢）。
+- `loss.smpl.hard_sample_weighting: {enabled, alpha, w_min, w_max}`（預設關，關時與改前逐位元相同）。
+  `loss_smpl.hard_sample_weights`：每人（每幀每 slot）難度 = 預測與 GT 的 body 旋轉矩陣誤差 ||R−R_gt||²，關節 1–21、
+  不含 root、no_grad；有效人之間 w = (h / mean h)^alpha，反覆 clamp [w_min, w_max] 再調回平均 1（只做一次調整會讓離群值超過上限）。
+- 乘進 pose/beta、translation、mesh_translate、joints3d、joints2d（在 conf > 0.5 判斷之後乘）、vertices 的 has_smpl 遮罩；
+  presence、mask、camera、temporal 不加權。**只在 `torch.is_grad_enabled()` 時生效** → validation（no_grad）是原本的平均，可和舊 run 比。
+- log 多 `smpl_hard_weight_max / _min`、`smpl_hard_pose_err_mean`。
+- 驗證（CPU，scratchpad `check_hard_weight.py`，三來源真 batch）：關閉時與 git HEAD 差 0；同誤差時 w 全 1；一人 40° 其餘 5° → 該人 3.00、
+  其餘 ~0.95；no_grad 時與關閉差 0；梯度有限。
+- run：`configs/train/train_mamma_joint_4v_hard.yaml`（= 4v_ft + 加權，alpha 1、[0.25, 3]），`logs/mamma_joint_4v_hard/`，
+  tmux `joint4v_hard`，GPU 0+3。使用者選擇**完整續訓** `mamma_joint_4v_ft/ckpts/checkpoint_3.pt`（模型 + AdamW + scaler + steps，
+  cosine lr 沿用同一條 10 epoch 曲線）→ epoch 4–9 開加權；epoch 0–3 是沒加權的 4v_ft（該 run 在 epoch 3 後停掉）。
+- `trainer.py` 新選項 `checkpoint.resume_completed_epoch`（預設關）：epoch 結束存的檔記 `prev_epoch = e`，原本續訓會把 epoch e
+  重跑一次（lr 也倒回）；開了就從 e+1 開始。`checkpoint_step_*`（epoch 中途存的）不要開。
+- 進度：hard run 跑完 epoch 4–8（checkpoint_4–8），epoch 9 第 112 步時停掉（2026-12-14，lr 已降到峰值的 ~1%）。
+  ckpt8 在 frame 450（真實坐姿左跨右）6/6 判成跨腳，但腳踝沒跨過另一膝（越過 −17.7 cm，GT +6.0）。
+- `configs/train/train_mamma_joint_4v_rewarm.yaml`（已備好、**還沒跑過**）：完整續訓 hard checkpoint_8，lr 重新 warmup，
+  epoch 9–18（max_epochs 19；前 9/19 是佔位的常數，~300 步線性 warmup，再 cosine 到 1e-8），加權不變。
+  config 裡的峰值目前是 heads 1e-5 / rel_bias 5e-5 / aggregator 1e-6；用前要確認使用者要的峰值。`logs/mamma_joint_4v_rewarm/run.sh`。
+
+### 試過、已拿掉：左右鏡像增強（2026-12-14）
+- 動機：訓練資料裡「腳踝跨到另一膝外側」的深跨腳，右跨左 70 個、左跨右只有 3 個。
+- 做法：整個 clip（3 幀 × 4 視角）一起水平翻轉；K / E 鏡射；SMPL 左右關節對調、axis-angle y、z 變號；GT 關節重新 decode。
+  相機和投影都驗證過是精確的，但 body template 左右不對稱，鏡像後的 3D 關節和畫面差 2～6 cm。
+- 結果：
+  - ckpt8 在鏡像畫面上整體變差（camera loss 0.001 → 0.1），所以訓練一開始 loss 大約翻倍。
+  - 只用一個深跨腳 clip（s29）、lr 2e-5 微調 40 步：
+    - 只用鏡像版（左跨右）時，frame 450 越過 −17.7 → −1.6 cm，但翻轉後的 frame 450 完全崩掉；
+    - 原版 + 鏡像一起時是 −6.8 cm，但坐著沒跨腳的幀變差 9 mm，訓練資料的姿勢誤差多 63%，等於過擬合成「坐著就翹腳」。
+  - 改成混合 batch（這個 clip 原版 + 鏡像 + 3 個其他 clip）、lr ≤ 2e-6 跑 60 步：跨腳只進步 1～3 cm，訓練誤差多 3～11%。
+- 使用者決定拿掉。程式（`mirror_aug.py`、`sys_smpl_multi.py` 的 `mirror_prob`、mirror config）已刪除，
+  備份在 session scratchpad 的 `removed_mirror/`（之後可能被清掉）。

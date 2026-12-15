@@ -506,6 +506,45 @@ def _seq_trust(batch, marker, n, device, dtype):
     return trust
 
 
+def hard_sample_weights(pred_pose, gt_pose, has_smpl, alpha: float = 1.0, w_min: float = 0.25,
+                        w_max: float = 3.0, joints=tuple(range(1, 22))):
+    """Per-person loss weights that grow with how badly that person's body pose is predicted.
+
+    Hardness h_i = mean over T frames and the body joints of ||R_pred - R_gt||_F^2 (the
+    rotation error the pose loss uses; root excluded, it carries the camera gauge),
+    computed without gradient. Among the valid people (has_smpl > 0.5) of this batch:
+    w_i = clamp((h_i / mean h) ** alpha, w_min, w_max), then rescaled to mean 1, so the
+    loss scale and the meaning of the learning rate stay what they were.
+
+    pred_pose / gt_pose: (N, T, >=72) axis-angle; has_smpl: (N,) or (N, T).
+    Returns (weights (N,) float, stats dict of detached scalars).
+    """
+    with torch.no_grad():
+        p = pred_pose[..., :72].float()
+        g = gt_pose[..., :72].float()
+        if p.dim() == 2:
+            p, g = p[:, None], g[:, None]
+        err = ((axis_angle_to_rotmat(p) - axis_angle_to_rotmat(g)) ** 2).sum(dim=(-1, -2))  # (N,T,24)
+        hard = err[..., list(joints)].mean(dim=(-1, -2))  # (N,)
+        valid = has_smpl.reshape(has_smpl.shape[0], -1).float().amax(dim=-1) > 0.5
+        w = torch.ones_like(hard)
+        stats = {"smpl_hard_weight_max": hard.new_ones(()), "smpl_hard_weight_min": hard.new_ones(()),
+                 "smpl_hard_pose_err_mean": hard.new_zeros(())}
+        if int(valid.sum()) >= 2:
+            h = hard[valid]
+            r = (h / h.mean().clamp(min=1e-8)).pow(float(alpha))
+            # clamp and rescale to mean 1, repeated: a single rescale after the clamp would
+            # push an outlier back above w_max (one 40-deg person among 5-deg ones -> 6.2)
+            for _ in range(20):
+                r = (r / r.mean().clamp(min=1e-8)).clamp(float(w_min), float(w_max))
+            w[valid] = r
+            stats = {"smpl_hard_weight_max": r.max(), "smpl_hard_weight_min": r.min(),
+                     "smpl_hard_pose_err_mean": h.mean()}
+        elif int(valid.sum()) == 1:
+            stats["smpl_hard_pose_err_mean"] = hard[valid].mean()
+    return w, stats
+
+
 def compute_smpl_loss(
     predictions,
     batch,
@@ -907,6 +946,26 @@ def compute_smpl_loss(
         _trust = _seq_trust(batch, kwargs["untrusted_seq_marker"], _n, has_smpl.device, torch.float32)
         _slot_trust = _trust.to(has_smpl.dtype).repeat_interleave(has_smpl.numel() // _n).reshape(has_smpl.shape)
         has_smpl_trusted = has_smpl * _slot_trust
+    # Optional hard-sample weighting (loss.smpl.hard_sample_weighting.enabled): people whose
+    # body pose is predicted worse than the batch average get a larger share of the SMPL
+    # terms (pose/beta, translation, 3D/2D joints, vertices). Presence, mask, camera and the
+    # temporal terms are untouched. Off -> has_smpl_w is has_smpl and nothing changes.
+    hard_cfg = kwargs.get("hard_sample_weighting", None) or {}
+    slot_w = None
+    hard_stats = {}
+    has_smpl_w, has_smpl_trusted_w = has_smpl, has_smpl_trusted
+    # training steps only: validation runs under no_grad and keeps the plain average, so its
+    # numbers stay comparable with runs trained without the weighting
+    if bool(hard_cfg.get("enabled", False)) and has_smpl is not None and torch.is_grad_enabled():
+        slot_w, hard_stats = hard_sample_weights(
+            pred_pose, gt_pose, has_smpl,
+            alpha=float(hard_cfg.get("alpha", 1.0)),
+            w_min=float(hard_cfg.get("w_min", 0.25)),
+            w_max=float(hard_cfg.get("w_max", 3.0)),
+        )
+        _w = slot_w.to(device=has_smpl.device).reshape(-1, *([1] * (has_smpl.dim() - 1)))
+        has_smpl_w = has_smpl.to(_w.dtype) * _w
+        has_smpl_trusted_w = has_smpl_trusted.to(_w.dtype) * _w
     presence_loss_type = str(kwargs.get("presence_loss_type", "bce")).lower()
     presence_focal_alpha = kwargs.get("presence_focal_alpha", None)
     if presence_focal_alpha is not None:
@@ -993,11 +1052,11 @@ def compute_smpl_loss(
             global_orient_weight=weight_global_orient,
             init_w=init_w,
             loss_type=loss_type,
-            has_smpl=has_smpl,
+            has_smpl=has_smpl_w,
             pose_joint_weights=pose_joint_weights,
-            has_smpl_global=has_smpl_trusted if "root" in _terms else None,
-            has_smpl_beta=has_smpl_trusted if "beta" in _terms else None,
-            has_smpl_body=has_smpl_trusted if "body_pose" in _terms else None,
+            has_smpl_global=has_smpl_trusted_w if "root" in _terms else None,
+            has_smpl_beta=has_smpl_trusted_w if "beta" in _terms else None,
+            has_smpl_body=has_smpl_trusted_w if "body_pose" in _terms else None,
         )
         loss_smpl_losses = smpl_plus_total
         loss_global_orient = _smpl_plus_dict["loss_smpl_global_orient"]
@@ -1087,7 +1146,7 @@ def compute_smpl_loss(
             raise ValueError(loss_type)
 
         if has_smpl is not None:
-            trans_mask = (has_smpl_trusted if "translation" in _terms else has_smpl).to(device=diff.device, dtype=diff.dtype)
+            trans_mask = (has_smpl_trusted_w if "translation" in _terms else has_smpl_w).to(device=diff.device, dtype=diff.dtype)
             if trans_mask.dim() == 1:
                 trans_mask = trans_mask[:, None].expand_as(diff)
             loss_trans = (diff * trans_mask).sum() / trans_mask.sum().clamp(min=1.0)
@@ -1103,7 +1162,7 @@ def compute_smpl_loss(
             raise ValueError(loss_type)
 
         if has_smpl is not None:
-            mesh_translate_mask = (has_smpl_trusted if "translation" in _terms else has_smpl).to(
+            mesh_translate_mask = (has_smpl_trusted_w if "translation" in _terms else has_smpl_w).to(
                 device=diff.device, dtype=diff.dtype)
             if mesh_translate_mask.dim() == 1:
                 mesh_translate_mask = mesh_translate_mask[:, None].expand_as(diff)
@@ -1128,7 +1187,8 @@ def compute_smpl_loss(
         loss_joints3d = compute_smpl_3d_joint_loss(
             pred_joints_world[..., :24, :],
             gt_joints3d_world[..., :24, :],
-            batch={**batch, "has_smpl": has_smpl_trusted} if "joints3d" in _terms else batch,
+            batch=({**batch, "has_smpl": has_smpl_trusted_w if "joints3d" in _terms else has_smpl_w}
+                   if has_smpl is not None else batch),
             loss_type=joints3d_loss_type,
             pelvis_center=True,
             pelvis_ids=(1, 2),
@@ -1316,6 +1376,9 @@ def compute_smpl_loss(
                     pred_body_joints2d.detach().abs().amax(dim=-1) <= joints2d_max_norm
                 ).to(dtype=diff.dtype)
                 valid_f = valid_f * sane
+            if slot_w is not None:
+                # applied after the > 0.5 confidence test so a weight < 1 cannot drop joints
+                valid_f = valid_f * slot_w.to(device=valid_f.device, dtype=valid_f.dtype).reshape(-1, 1, 1)
             joints2d_joint_weights = build_smpl24_joint_weights(
                 device=diff.device,
                 dtype=diff.dtype,
@@ -1383,7 +1446,7 @@ def compute_smpl_loss(
         # L1 in SMPL space
         vertex_diff = (pred_vertices_smpl - gt_vertices_smpl).abs().mean(dim=(-1, -2))
         if has_smpl is not None:
-            vertex_mask = (has_smpl_trusted if "vertices" in _terms else has_smpl).to(
+            vertex_mask = (has_smpl_trusted_w if "vertices" in _terms else has_smpl_w).to(
                 device=vertex_diff.device, dtype=vertex_diff.dtype)
             if vertex_mask.dim() == 1:
                 vertex_mask = vertex_mask[:, None].expand_as(vertex_diff)
@@ -1536,6 +1599,7 @@ def compute_smpl_loss(
         "smpl_presence_positive_prob_mean": smpl_presence_positive_prob_mean,
         "smpl_presence_empty_prob_mean": smpl_presence_empty_prob_mean,
         "smpl_joints2d_max_abs": smpl_joints2d_max_abs,
+        **hard_stats,
     }
 
 
