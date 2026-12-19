@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, prediction_world
+from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, JOINTS_HELP, prediction_world
 from multismpl.eval.protocols import mamma as proto
 from multismpl.paths import PATHS
 
@@ -63,7 +63,9 @@ def main():
     ap.add_argument('--dataset-root', type=Path, default=None)
     ap.add_argument('--max-frames', type=int, default=0)
     ap.add_argument('--select', choices=FF_SELECT, default='top2nms', help=FF_SELECT_HELP)
+    ap.add_argument('--joints', type=int, choices=[22, 24], default=24, help=JOINTS_HELP)
     opt = ap.parse_args()
+    proto.N_BODY = opt.joints              # SMPL-N joint count of fair_regressed_metrics / decode_gt (protocol code unchanged)
     root = opt.dataset_root or (PATHS.mamma_dance if opt.dataset == 'dance' else PATHS.mamma_singles)
     singles = opt.dataset == 'singles'
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -105,6 +107,7 @@ def main():
                 out[k]['sequences'] = len(out['per_sequence'])
             print(f'== {k:4s}: ' + ' '.join(f'{kk[:-3]}={r[kk]:.2f}' for kk in KEYS) + f' pairs {len(pairs_all[k])}/{gt_all[k]}', flush=True)
     opt.out.parent.mkdir(parents=True, exist_ok=True)
+    out['body_joints'] = f'SMPL-{opt.joints}'
     opt.out.write_text(json.dumps(out, indent=1))
 
 

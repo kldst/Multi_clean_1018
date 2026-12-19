@@ -2,15 +2,18 @@
 only for the frames Harmony4D_testing/eval/eval_h4d_nano.py scores (last frame of every 10th temporal clip).
 
 Contract per frame = eval_h4d_nano.py's: Harmony4DDataset single-frame loader (fisheye undistortion), causal T=3
-window of the same consecutive run, top-2 presence slots WITHOUT NMS, camera-0 coordinates. Views: one seeded random
-draw of 4 cameras per sequence among those present in every frame (identical for every checkpoint).
+window of the same consecutive run, camera-0 coordinates. People: Adaptive-K (multismpl.inference.adaptive_k, the
+thesis rule; --select adaptive-k, default), or the evaluator's top-2 presence without NMS (--select top2) / with 3D NMS
+(--select nms). Views: the fixed 4 cameras per sequence of configs/harmony4d_views.json (default, thesis; made by
+select-views), or with --views-json none one seeded random draw of 4 cameras among those present in every frame.
 
   python -m multismpl.inference.harmony4d --out <dir>
   python -m multismpl.inference.harmony4d select-views --out views.json
   python -m multismpl.inference.harmony4d export --views-json views.json --out <dir>
 
 Per sequence <out>/<seq>.npz (camera 0 = world frame):
-  pose (F,2,72) beta (F,2,10) trans (F,2,3) presence slots masks (F,2,4,259,259)
+  pose (F,2,72) beta (F,2,10) trans (F,2,3) presence slots masks (F,2,4,259,259)   the 2 selected people
+  top_slots (F,2) with --select adaptive-k: the top-2 + 3D NMS slots of the frame (before Adaptive-K)
   cand_* (F,C,...) mask-ranked candidates (for multismpl.tto.run --tracker candidates)
   K (4,3,3)  E (4,3,4) cam0 -> cam c  frame_ids (F,)  views (4,)
   scored_idx (S,) rows scored by the evaluator, scored_clips (S,), gt_v (S,2,6890,3) SMPL-topology GT (camera 0,
@@ -36,8 +39,9 @@ from multismpl.body.body_model import init_smplx
 from multismpl.body.smplx_body import _decode_smpl_batch
 from multismpl.data.harmony4d import Harmony4DDataset
 from multismpl.eval.protocols.common import topk_nms3d
+from multismpl.inference.adaptive_k import AdaptiveK
 from multismpl.inference.network import CachedTemporalHead, head_meta, load_model, person_masks, rank_candidates_by_mask, slot_outputs
-from multismpl.paths import MODEL_CONFIG, PATHS
+from multismpl.paths import MODEL_CONFIG, PATHS, REPO
 
 GENDER = {0: 'female', 1: 'male', 2: 'neutral'}   # harmony4d.py emits an integer code
 V, T = 4, 3
@@ -100,6 +104,7 @@ def run_sequence(model, ds, scored, seq_i, record, opt, device, smplx2smpl):
         views = [int(i) for i in np.random.default_rng(seq_i).permutation(avail)[:V]]
     sample_of = {(s, f): i for i, (s, f) in enumerate(ds.samples)}
     head = CachedTemporalHead(model, head_meta(V, device, T))
+    adaptive = AdaptiveK(2) if opt.select == 'adaptive-k' else None   # one per sequence, kept across consecutive runs
     rec, gts = defaultdict(list), defaultdict(list)
     K0 = cam0 = E0 = None
     prev_id = None
@@ -120,11 +125,14 @@ def run_sequence(model, ds, scored, seq_i, record, opt, device, smplx2smpl):
                 imgs = imgs / 255.
             pred, tokens, patch = head(imgs)
             prob, tr, pose, beta = slot_outputs(pred)
-            if opt.select == 'nms':                                      # same rule as the MAMMA evaluators
+            if opt.select in ('nms', 'adaptive-k'):                      # same rule as the MAMMA evaluators
                 sel = topk_nms3d(prob, tr, 2)
             else:
                 sel = [int(i) for i in np.argsort(-prob)[:2]]           # eval_h4d_nano: top-2, no NMS
             m = person_masks(model, pred, tokens, imgs[None], patch, list(range(len(prob))))
+            if adaptive is not None:
+                rec['top_slots'].append(np.asarray(sel))
+                sel = [int(k) for k in adaptive.step(prob, tr, beta, m >= 128)]
             csel = rank_candidates_by_mask(m, prob, sel, opt.candidates)
             for k, arr in (('pose', pose), ('beta', beta), ('trans', tr), ('presence', prob)):
                 rec[k].append(arr[sel])
@@ -146,7 +154,8 @@ def run_sequence(model, ds, scored, seq_i, record, opt, device, smplx2smpl):
                 gts['gt_v'].append(gv); gts['gt_n'].append(gn)
             del tokens, pred
     keys = ['pose', 'beta', 'trans', 'presence', 'slots', 'masks'] + \
-        [f'cand_{k}' for k in ('pose', 'beta', 'trans', 'presence', 'slots', 'masks')] + ['all_presence', 'all_trans', 'all_pose', 'all_beta', 'frame_ids']
+        [f'cand_{k}' for k in ('pose', 'beta', 'trans', 'presence', 'slots', 'masks')] + ['all_presence', 'all_trans', 'all_pose', 'all_beta', 'frame_ids'] + \
+        (['top_slots'] if adaptive is not None else [])
     np.savez_compressed(opt.out / f'{record.name.replace("/", "_")}.npz', **{k: np.stack(rec[k]) for k in keys},
                         **{k: np.stack(v) for k, v in gts.items()}, K=K0, E=E0, views=np.array(views))
     return {'frames': len(frames), 'scored': len(gts['scored_idx']), 'views': views}
@@ -160,19 +169,22 @@ def run_inference(argv):
     ap.add_argument('--config', type=Path, default=MODEL_CONFIG, help='model config')
     ap.add_argument('--stride', type=int, default=10, help='evaluator: every stride-th temporal clip is scored')
     ap.add_argument('--candidates', type=int, default=4)
-    ap.add_argument('--select', choices=['top2', 'nms'], default='top2',
-                    help="top2: eval_h4d_nano's top-2 presence, no NMS (the reported protocol); "
-                         "nms: top-2 presence with 3D NMS at 0.25 m, as the MAMMA evaluators")
+    ap.add_argument('--select', choices=['adaptive-k', 'top2', 'nms'], default='adaptive-k',
+                    help="adaptive-k (default, thesis): Adaptive-K (multismpl.inference.adaptive_k); top2: eval_h4d_nano's "
+                         "top-2 presence, no NMS; nms: top-2 presence with 3D NMS at 0.25 m, as the MAMMA evaluators")
     ap.add_argument('--sequences', nargs='*', default=None, help='sequence names (record.name with / -> _)')
     ap.add_argument('--views', nargs=V, default=None, metavar='CAM',
                     help='fixed camera names, e.g. cam01 cam02 cam03 cam04 (first = camera 0); '
                          'default: the evaluator\'s seeded random draw')
-    ap.add_argument('--views-json', type=Path, default=None,
-                    help='per-sequence camera names {sequence: [4 names]} (generated by select-views)')
+    ap.add_argument('--views-json', default=str(REPO / 'configs/harmony4d_views.json'),
+                    help="per-sequence camera names {sequence: [4 names]} (generated by select-views); default: the thesis "
+                         "views configs/harmony4d_views.json; 'none' = the evaluator's seeded random draw (or --views)")
     ap.add_argument('--max-frames', type=int, default=0)
     ap.add_argument('--device', default='cuda')
     opt = ap.parse_args(argv)
-    opt.views_per_seq = json.loads(opt.views_json.read_text()) if opt.views_json else None
+    if opt.views:
+        opt.views_json = 'none'
+    opt.views_per_seq = None if opt.views_json == 'none' else json.loads(Path(opt.views_json).read_text())
     opt.out.mkdir(parents=True, exist_ok=True)
     device = torch.device(opt.device)
     torch.set_num_threads(4)

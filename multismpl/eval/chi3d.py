@@ -1,4 +1,4 @@
-"""CHI3D s04 metrics for network predictions or fits: eval/CHI3D/eval_chi3d.py's transcription of MV4DHMR test.py.
+"""CHI3D metrics (train/s03 by default = the thesis subject; --subject s04) for network predictions or fits: eval/CHI3D/eval_chi3d.py's transcription of MV4DHMR test.py.
 SMPL-X -> smplx2smpl -> J_regressor_h36m -> H36M-14, both sides rooted on their own SMPL-X kinematic joint 0;
 greedy matching on absolute PVE with a 500 mm gate (--gate-mm inf scores every pair); camera-0 coordinates;
 sequences aggregated weighted by matched person-frames. Also SMPL-22 (MAMMA dance definition).
@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from multismpl.body.smplx_body import _get_smplx_model, set_smplx_model_root
-from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, feedforward_selection, load_smpl_jreg, load_smplx2smpl, smpl22_metrics
+from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, JOINTS_HELP, feedforward_selection, load_smpl_jreg, load_smplx2smpl, smpl22_metrics
 from multismpl.eval.protocols.chi3d import aggregate, pair_metrics, rotmat_to_aa
 from multismpl.eval.protocols.common import PVE_MATCH_THRESH_MM, match_greedy_pve
 from multismpl.paths import PATHS
@@ -38,6 +38,8 @@ def load_gt(seqroot, name):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--kind', choices=['infer', 'fit'], required=True)
+    ap.add_argument('--joints', type=int, choices=[22, 24], default=24, help=JOINTS_HELP)
+    ap.add_argument('--subject', default='s03', help='CHI3D train subject of the inference (thesis: s03; MV4DHMR test.py: s04)')
     ap.add_argument('--pred-dir', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--infer-dir', type=Path, default=None, help='--kind fit: the inference folder (sequence names, frames)')
@@ -46,7 +48,7 @@ def main():
     ap.add_argument('--gate-mm', type=float, default=PVE_MATCH_THRESH_MM, help='PVE matching gate (test.py: 500); inf = no gate')
     opt = ap.parse_args()
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    seqroot = (opt.dataset_root or PATHS.chi3d) / 'train/s04'
+    seqroot = (opt.dataset_root or PATHS.chi3d) / 'train' / opt.subject
     smplx2smpl = torch.tensor(load_smplx2smpl(), device=dev)
     j_regressor = np.load(PATHS.j_regressor_h36m).astype(np.float32)
     smpl_jreg = load_smpl_jreg()
@@ -62,7 +64,7 @@ def main():
         info = d if opt.kind == 'infer' else dict(np.load((opt.infer_dir or opt.pred_dir) / f.name))
         name, frames = str(info['sequence']), info['frames']
         if opt.kind == 'infer':
-            pose, beta, pelvis = feedforward_selection(d, opt.select, stored_is_top2nms=True)
+            pose, beta, pelvis = feedforward_selection(d, opt.select, stored_is_top2nms='top_slots' not in d)
         else:
             pose, beta, pelvis = d['pose'], d['beta'], d['anchor']
         gt, gt_pose72, R, T = load_gt(seqroot, name)
@@ -83,7 +85,7 @@ def main():
                 fp += f_p
                 for p, g in matches:
                     pairs.append(pair_metrics(pv_smpl[p], gt_v_smpl[g], pj22[p, 0:1], gt_j22[g, 0:1], pj22[p], gt_j22[g], j_regressor)
-                                 | smpl22_metrics(pv_smpl[p], gt_v_smpl[g], smpl_jreg))
+                                 | smpl22_metrics(pv_smpl[p], gt_v_smpl[g], smpl_jreg, opt.joints))
         r = aggregate(pairs, n_people * n, fp)
         r['sequence'] = name
         for k in ('smpl22_mpjpe_mm', 'smpl22_pa_mpjpe_mm'):           # extra keys (aggregate() keeps test.py's)
@@ -99,7 +101,7 @@ def main():
     summ.update(sequences=len(rows), gt_person_frames=g, matched_person_frames=m, false_positives=fpt,
                 recall=100 * m / g if g else 0, precision=100 * m / (m + fpt) if m + fpt else 0)
     opt.out.parent.mkdir(parents=True, exist_ok=True)
-    opt.out.write_text(json.dumps({'kind': opt.kind, 'pred_dir': str(opt.pred_dir), **({'select': opt.select} if opt.kind == 'infer' else {}), 'summary': summ, 'per_sequence': rows}, indent=1))
+    opt.out.write_text(json.dumps({'kind': opt.kind, 'pred_dir': str(opt.pred_dir), **({'select': opt.select} if opt.kind == 'infer' else {}), 'subject': opt.subject, 'body_joints': f'SMPL-{opt.joints}', 'summary': summ, 'per_sequence': rows}, indent=1))
     print('== ' + ' '.join(f'{k[:-3]}={summ[k]:.2f}' for k in KEYS) + f' recall={summ["recall"]:.2f}% ({m}/{g}) seqs={len(rows)}', flush=True)
 
 

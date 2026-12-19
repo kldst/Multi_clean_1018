@@ -89,6 +89,17 @@ def cam0(d, n):
     return E[:n, 0] if E.ndim == 4 else E[0]
 
 
+def tracks_from_fixed(d, n):
+    """d = inference npz whose slots are already in track order (Adaptive-K): track p = selected slot p in every frame.
+    No re-linking, nothing marked ambiguous or missing."""
+    pose_w, pelvis_w = gauge_to_world(d['pose'][:n], d['trans'][:n], cam0(d, n))
+    P = pelvis_w.shape[1]
+    assert d['masks'].shape[:2] == d['slots'].shape, 'masks / slots of the selected people'
+    assert all(len(set(row)) == P for row in d['slots'][:n]), 'a slot was selected twice in one frame'
+    return Tracks(pose_w, d['beta'][:n], pelvis_w, d['masks'][:n], np.tile(np.arange(P), (n, 1)), np.zeros(n, bool),
+                  np.zeros((n, P), bool))
+
+
 def tracks_from_slots(d, n):
     """d = inference npz (camera-0 gauge slots)."""
     pose_w, pelvis_w = gauge_to_world(d['pose'][:n], d['trans'][:n], cam0(d, n))

@@ -5,44 +5,47 @@ a per-person silhouette mask from a few calibrated views; a mask-based **test-ti
 bodies against those masks. No 2D keypoint detector, no differentiable renderer and no ground-truth poses are used.
 
 ```
-videos (V views) ─► network ──────────► top-k slots ─► Joint Candidate ─► TTO ────────────► SMPL-X per person
-                    per frame: 20        (network       Tracking (JCT)     fit the bodies     (world frame)
-                    person slots         score)         who is who         to the masks
-                    (presence, SMPL-X,                  over time
+videos (V views) ─► network ──────────► Adaptive-K ───────► TTO ────────────► SMPL-X per person
+                    per frame: 20        which slots are     fit the bodies     (world frame)
+                    person slots         the P people,       to the masks
+                    (presence, SMPL-X,   frame by frame
                     pelvis, masks)
 ```
 
-The same three steps run on every dataset:
-1. **top-k**: per frame, the k most present slots (3D NMS where the benchmark's evaluator uses it; singles: causal
-   top-1); these seed the tracking. The "network" score is separate and the same on every dataset: per frame the 2 most
-   present slots with 3D NMS (0.25 m), each GT person matched to the nearest one (`--select top2nms`, the evaluators'
-   default for `--kind infer`). The inference also stores 4 mask-ranked candidates per frame (the top-k slots
-   first, then other slots whose masks are visible in at least half of the views).
-2. **Joint Candidate Tracking**: places every candidate in 3D by triangulating its mask centroids and links candidates
-   into P person tracks, all people assigned jointly per frame (Hungarian on motion + mask IoU + confidence). It can
-   replace a slot that top-k picked wrongly (a bystander, a duplicate). Candidates closer than 25 cm count as one
-   person, except that two top-k slots are never merged (people hugging), and among duplicates the one whose own body
-   agrees with its mask triangulation is kept. A slot the network barely believes in (presence < 0.1) is not made
-   confident by its masks, and a track that lost its person can take back a clearly visible, unclaimed candidate at
-   any distance. Frames where a person is still not found are filled from the neighbouring frames. No ground truth
-   is used.
-3. **TTO**: fits each track's SMPL-X to its masks in all views over the whole sequence; temporal smoothness is
-   switched off only for the person who is missing or touching someone, not for everyone in that frame.
+The same three steps run on every dataset (the thesis pipeline, the default of every command and script):
+1. **Network**: per frame and per person slot a presence probability, SMPL-X, the pelvis in 3D and a silhouette mask
+   in every view.
+2. **Adaptive-K** (`multismpl/inference/adaptive_k.py`, run inside the inference): causally, frame by frame, picks
+   which slots are the P people and keeps who is who. When every person is clearly present it takes the most present
+   slots near the previous people; otherwise every slot competes on pelvis distance, body shape, mask overlap and
+   presence, and a weak copy of someone already chosen is not taken as a second person. One person (singles): the
+   most present slot while it stays near the previous choice, otherwise the closest of 4 mask-ranked candidates. No
+   ground truth, no cameras.
+3. **TTO**: fits each chosen person's SMPL-X to its masks in all views over the whole sequence
+   (`multismpl.tto.run --tracker fixed`, the people exactly as Adaptive-K chose them).
 
-Scores match predictions to the ground-truth people of each frame (the benchmark's protocol), for the network and the
-TTO rows alike.
+Scores match predictions to the ground-truth people of each frame (the benchmark's protocol). The "Top-P" row is the
+network alone: per frame the P most present slots with 3D NMS (0.25 m), each GT person matched to the nearest one
+(`--select top2nms`, the evaluators' default for `--kind infer`). The "Adaptive-K" row scores Adaptive-K's choice
+without TTO (`--select stored`).
+
+The older pipeline (top-k slots → 4 mask candidates → Joint Candidate Tracking → TTO) is still available:
+`TRACKER=jct scripts/run_benchmark.sh ...`, or `--select presence --candidates 4` for the inference and
+`--tracker candidates` for `multismpl.tto.run`. Its numbers are in [docs/RESULTS.md](docs/RESULTS.md).
 
 ## Results (MPJPE / PA-MPJPE, mm)
 
-| Benchmark | Metric | Network | + TTO |
-|---|---|---|---|
-| MAMMA Dance (18 seq., 2 people, 4 views) | SMPL-22 | 54.94 / 39.28 | **41.72 / 30.60** |
-| CHI3D s04 (MV4DHMR `test.py` protocol) | H36M-14 | 57.82 / 34.13 | **44.44 / 29.40** |
-| MAMMA singles (22 seq.) | SMPL-22 | 61.69 / 43.60 | **48.49 / 36.29** |
-| Harmony4D test (close interaction) | SMPL-22 | 56.91 / 39.26 | **44.28 / 32.41** |
+Checkpoint `joint4v_hard_ep8.pt`, 4 views. SMPL-24 = all 24 SMPL joints (`--joints 24`, default).
 
-The model was not trained on CHI3D. Comparisons with other methods under the same protocols, and how every number is
-computed, are in [docs/RESULTS.md](docs/RESULTS.md).
+| Benchmark | Metric | Top-P | Adaptive-K | + TTO |
+|---|---|---|---|---|
+| MAMMA Dance (18 seq., 2 people) | SMPL-24 | 47.77 / 35.73 | 47.80 / 35.75 | **38.83 / 28.49** |
+| CHI3D s03 (not trained on) | H36M-14, 500 mm gate | 46.65 / 29.48 | 46.38 / 29.47 | **34.46 / 23.57** |
+| MAMMA singles (22 seq.) | SMPL-24 | 58.00 / 41.37 | 49.44 / 36.56 | **40.35 / 30.66** |
+| Harmony4D test (close interaction) | SMPL-24, no gate | 43.65 / 32.93 | 43.70 / 32.86 | **35.99 / 28.05** |
+
+Harmony4D uses one fixed set of 4 views per sequence (`configs/harmony4d_views.json`), the same for every method.
+Comparisons with other methods and the older checkpoint's numbers are in [docs/RESULTS.md](docs/RESULTS.md).
 
 ## Install
 
@@ -68,8 +71,8 @@ Then copy `configs/paths.example.yaml` to `configs/paths.yaml` and fill in the c
 OUT=outputs/dance DEVICE=cuda scripts/run_benchmark.sh dance        # dance | singles | chi3d | harmony4d
 
 # or step by step
-python -m multismpl.inference.mamma --out outputs/dance/infer                     # 1. network (+ masks)
-python -m multismpl.tto.run --infer outputs/dance/infer --out outputs/dance/fit  # 2. JCT + TTO
+python -m multismpl.inference.mamma --out outputs/dance/infer                     # 1. network + Adaptive-K
+python -m multismpl.tto.run --infer outputs/dance/infer --out outputs/dance/fit  # 2. TTO
 python -m multismpl.eval.mamma --dataset dance --kind fit --pred-dir outputs/dance/fit --out outputs/dance/eval.json
 
 # MAMMA markerless multi-person scenes (no GT; people count read from the sequence name)
@@ -85,11 +88,13 @@ python -m multismpl.inference.harmony4d select-views --out views.json
 python -m multismpl.inference.harmony4d export --views-json views.json --out outputs/harmony4d/export
 ```
 
-Pass `--views-json views.json` to inference to use the same cameras as the export.
-The optional `select-views` command uses ground-truth joints. For the default benchmark, use the seeded camera selection.
+Inference uses `configs/harmony4d_views.json` by default (the benchmark's views); pass `--views-json views.json` to use
+the same cameras as an export, or `--views-json none` for the seeded random draw of the older numbers.
 
 Every command takes `--help`. Each step skips sequences whose output already exists, so runs can be resumed.
-`LEGACY=1 scripts/run_benchmark.sh ...` (or `multismpl.tto.run --tracker slots`) runs the older per-dataset trackers.
+`TRACKER=jct scripts/run_benchmark.sh ...` runs the older Joint Candidate Tracking pipeline, `LEGACY=1` the oldest
+per-dataset trackers (`multismpl.tto.run --tracker slots`); both score SMPL-22, CHI3D s04 and random Harmony4D views as
+those numbers did.
 
 ### Frame-by-frame, without cameras or TTO
 
@@ -126,13 +131,13 @@ multismpl/
   model/              the network: VGGT aggregator + temporal SMPL head + DPT person-mask head (+ camera head)
   body/               SMPL-X decoding and coordinate conversions
   data/               image preprocessing and the Harmony4D loader
-  inference/          step 1, one module per dataset (mamma, chi3d, harmony4d)
-  tto/                step 2: silhouette losses, triangulation, tracking (JCT), the fit, CLI (run.py),
+  inference/          step 1, one module per dataset (mamma, chi3d, harmony4d); adaptive_k.py (who is who)
+  tto/                step 2: silhouette losses, triangulation, tracking (fixed / JCT), the fit, CLI (run.py),
                       online.py (frame-by-frame tracking without cameras)
   eval/               step 3: one evaluator per benchmark; protocols/ holds the official protocol code
   train/              training: launch.py (entry), trainer.py, losses, utils/ (optimizer, checkpoints, logging)
 configs/              model_nano4.yaml (architecture of the released checkpoint), paths.example.yaml,
-                      train/train_mamma_harmony4d.yaml
+                      harmony4d_views.json (benchmark views), train/train_mamma_harmony4d.yaml
 scripts/              run_benchmark.sh, run_markerless.sh
 tests/                CPU tests on synthetic data (pytest)
 docs/                 RESULTS.md, ONLINE_TRACKING.md

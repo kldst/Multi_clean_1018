@@ -1,11 +1,15 @@
-"""Step 1 for CHI3D s04: network inference with the exact contract of eval/CHI3D/eval_chi3d.py (4 cameras, every
-3rd frame scored, T = 3 consecutive frames ending at the scored one, process_one_image with identity extrinsics and
-intrinsics_wo_distortion, top2_nms3d, camera-0 coordinates) plus the person masks on the scored frame.
+"""Step 1 for CHI3D (train/s03 by default, the thesis subject; --subject s04 for the MV4DHMR test.py split): network
+inference with the exact contract of eval/CHI3D/eval_chi3d.py (4 cameras, every 3rd frame scored, T = 3 consecutive
+frames ending at the scored one, process_one_image with identity extrinsics and intrinsics_wo_distortion, camera-0
+coordinates) plus the person masks on the scored frame. People: Adaptive-K over the scored frames
+(multismpl.inference.adaptive_k, the thesis rule; --select adaptive-k, default) or top2_nms3d (--select top2nms).
 
-  python -m multismpl.inference.chi3d --out <dir> [--candidates C (default 4)]
+  python -m multismpl.inference.chi3d --out <dir> [--candidates C (default 0)]
 
 Per sequence <out>/<safe_name>.npz (camera 0 = world frame):
-  pose (F,2,72) beta (F,2,10) trans (F,2,3) presence slots masks (F,2,4,259,259)   F = scored frames
+  pose (F,2,72) beta (F,2,10) trans (F,2,3) presence slots masks (F,2,4,259,259)   F = scored frames, selected people
+  top_slots (F,2) with --select adaptive-k: the top2_nms3d slots (before Adaptive-K)
+  all_presence (F,Q) all_trans (F,Q,3) all_pose (F,Q,72) all_beta (F,Q,10)   every slot (feed-forward top-2 + NMS score)
   cand_* (F,C,...) with --candidates C
   K (4,3,3) crop intrinsics (518 px)  E (4,3,4) cam0 -> cam c ([I|0] for camera 0)  frames (F,) scored frame ids  sequence
 """
@@ -21,6 +25,7 @@ import torch
 
 from multismpl.eval.protocols.chi3d import CAMERAS
 from multismpl.eval.protocols.common import top2_nms3d
+from multismpl.inference.adaptive_k import AdaptiveK
 from multismpl.inference.network import head_meta, image_preprocessor, load_model, person_masks, rank_candidates_by_mask, slot_outputs
 from multismpl.paths import MODEL_CONFIG, PATHS
 
@@ -55,9 +60,12 @@ def run_sequence(model, pre, meta, seqroot, name, opt, device):
         expected = min(expected, opt.max_samples_per_sequence)
     Kraw, E = cameras(seqroot, name)
     Kcrop = [None] * 4
-    keys = ['pose', 'beta', 'trans', 'presence', 'slots', 'masks', 'frames']
+    keys = ['pose', 'beta', 'trans', 'presence', 'slots', 'masks', 'frames', 'all_presence', 'all_trans', 'all_pose', 'all_beta']
     if opt.candidates:
         keys += [f'cand_{k}' for k in ('pose', 'beta', 'trans', 'presence', 'slots', 'masks')]
+    adaptive = AdaptiveK(2) if opt.select == 'adaptive-k' else None
+    if adaptive is not None:
+        keys.append('top_slots')
     rec = {k: [] for k in keys}
     history = deque(maxlen=3)
     with torch.inference_mode():
@@ -83,16 +91,22 @@ def run_sequence(model, pre, meta, seqroot, name, opt, device):
             prob, tr, pose, beta = slot_outputs(pred)
             sel = top2_nms3d(prob, tr)
             cur = [t[-1:] for t in tokens]                           # masks on the scored frame only
-            m = person_masks(model, pred, cur, images[-1:], patch, list(range(len(prob))) if opt.candidates else sel)
+            every = opt.candidates or adaptive is not None           # candidates / Adaptive-K need every slot's mask
+            m = person_masks(model, pred, cur, images[-1:], patch, list(range(len(prob))) if every else sel)
+            if adaptive is not None:
+                rec['top_slots'].append(np.asarray(sel))
+                sel = [int(k) for k in adaptive.step(prob, tr, beta, m >= 128)]
             if opt.candidates:
                 csel = rank_candidates_by_mask(m, prob, sel, opt.candidates)
                 for k, arr in (('pose', pose), ('beta', beta), ('trans', tr), ('presence', prob), ('masks', m)):
                     rec[f'cand_{k}'].append(arr[csel])
                 rec['cand_slots'].append(np.asarray(csel))
+            if every:
                 m = m[sel]
             rec['pose'].append(pose[sel]); rec['beta'].append(beta[sel]); rec['trans'].append(tr[sel])
             rec['presence'].append(prob[sel]); rec['slots'].append(np.asarray(sel)); rec['masks'].append(m)
             rec['frames'].append(frame)
+            rec['all_presence'].append(prob); rec['all_trans'].append(tr); rec['all_pose'].append(pose); rec['all_beta'].append(beta)
             del tokens, pred
     for cap in caps:
         cap.release()
@@ -108,15 +122,18 @@ def main():
     ap.add_argument('--checkpoint', type=Path, default=None, help='default: configs/paths.yaml checkpoint')
     ap.add_argument('--config', type=Path, default=MODEL_CONFIG, help='model config')
     ap.add_argument('--sequences', nargs='*', default=None)
-    ap.add_argument('--candidates', type=int, default=4,
-                    help='C mask-ranked candidates stored for Joint Candidate Tracking (multismpl.tto.run); 0 = none')
+    ap.add_argument('--subject', default='s03', help='CHI3D train subject (thesis: s03; MV4DHMR test.py: s04)')
+    ap.add_argument('--select', choices=['adaptive-k', 'top2nms'], default='adaptive-k',
+                    help='adaptive-k (default, thesis): Adaptive-K; top2nms: the evaluator\'s top-2 presence + 3D NMS')
+    ap.add_argument('--candidates', type=int, default=0,
+                    help='C mask-ranked candidates stored for Joint Candidate Tracking (multismpl.tto.run --tracker candidates); 0 = none')
     ap.add_argument('--max-sequences', type=int, default=0)
     ap.add_argument('--max-samples-per-sequence', type=int, default=0)
     ap.add_argument('--device', default='cuda')
     opt = ap.parse_args()
     opt.out.mkdir(parents=True, exist_ok=True)
     opt.checkpoint = opt.checkpoint or PATHS.checkpoint
-    seqroot = (opt.dataset_root or PATHS.chi3d).resolve() / 'train/s04'
+    seqroot = (opt.dataset_root or PATHS.chi3d).resolve() / 'train' / opt.subject
     names = sorted(p.stem for p in (seqroot / 'smplx').glob('*.json'))
     if opt.sequences:
         names = [n for n in names if n in opt.sequences or safe(n) in opt.sequences]

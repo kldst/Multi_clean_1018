@@ -1,14 +1,17 @@
 """Step 1 for MAMMA videos (dance, singles, markerless scenes): network inference with the fair evaluator's contract
 (eval/mamma_eval_dance/eval_mamma_dance_comparison.py: video decode + process_one_image crop, causal T=3 window,
-top-k presence + 3D NMS slot selection incl. its fallback, camera-0 gauge) plus the person masks, and C mask-ranked
-candidates per frame for Joint Candidate Tracking (multismpl.tto.run).
+top-k presence + 3D NMS) plus the person masks; the P people of every frame are chosen with Adaptive-K
+(multismpl.inference.adaptive_k, the thesis rule; --select adaptive-k, default). Optionally C mask-ranked candidates
+per frame for Joint Candidate Tracking (multismpl.tto.run --tracker candidates).
 
   python -m multismpl.inference.mamma --out <dir>                                     # dance, 2 people
-  python -m multismpl.inference.mamma --dataset singles --people 1 --select track --out <dir>     # singles
-  python -m multismpl.inference.mamma --dataset markerless --people auto --candidates auto --out <dir>     # markerless
+  python -m multismpl.inference.mamma --dataset singles --people 1 --out <dir>       # singles
+  python -m multismpl.inference.mamma --dataset markerless --people auto --out <dir> # markerless
                                          (no GT; number of people read from the name, e.g. 260216_MultiMama_3_... -> 3)
+  --select presence: top-k presence + 3D NMS (no Adaptive-K); --select track: older causal one-person tracker.
 Per sequence <out>/<seq>.npz:
   pose (F,P,72) beta (F,P,10) trans (F,P,3) presence (F,P) slots (F,P)   the P selected slots (camera-0 gauge)
+  top_slots (F,P) with --select adaptive-k: the top-k + 3D NMS slots of the frame (before Adaptive-K)
   all_presence (F,Q) all_trans (F,Q,3) all_pose (F,Q,72) all_beta (F,Q,10)   every slot
   all_support (F,Q) with --candidates: fraction of views whose mask > 300 px
   masks (F,P,V,259,259) uint8                                            masks of the selected slots
@@ -28,6 +31,7 @@ import numpy as np
 import torch
 
 from multismpl.eval.protocols.common import topk_nms3d
+from multismpl.inference.adaptive_k import AdaptiveK, AdaptiveTop1
 from multismpl.inference.network import CachedTemporalHead, head_meta, load_model, person_masks, rank_candidates_by_mask, slot_outputs
 from multismpl.inference.video import video_worker
 from multismpl.paths import MODEL_CONFIG, PATHS
@@ -72,8 +76,11 @@ def run_sequence(model, seq_dir, opt, device):
     V = len(views)
     head = CachedTemporalHead(model, head_meta(V, device, opt.temporal_frames))
     tracker = CausalSingleTracker() if opt.select == 'track' else None
+    adaptive = None if opt.select != 'adaptive-k' else AdaptiveTop1() if people == 1 else AdaptiveK(people)
     rec = {k: [] for k in ('pose', 'beta', 'trans', 'presence', 'slots', 'masks', 'all_presence', 'all_trans',
                            'all_pose', 'all_beta')}
+    if adaptive is not None:
+        rec['top_slots'] = []
     if C:
         rec.update({f'cand_{k}': [] for k in ('pose', 'beta', 'trans', 'presence', 'slots', 'masks')})
         rec['all_support'] = []                       # fraction of views whose mask > 300 px, every slot
@@ -95,8 +102,16 @@ def run_sequence(model, seq_dir, opt, device):
             sel = topk_nms3d(prob, tr, people)
             if tracker is not None:
                 sel = tracker(prob, tr, sel)
-            run = list(range(len(prob))) if C else sel                    # candidates need every slot's mask
+            every = C or adaptive is not None                             # candidates / Adaptive-K need every slot's mask
+            run = list(range(len(prob))) if every else sel
             m = person_masks(model, pred, tokens, images.unsqueeze(0), patch, run)
+            if adaptive is not None:
+                rec['top_slots'].append(np.asarray(sel))
+                if people == 1:                                           # masks of 4 mask-ranked candidates around Top-1
+                    cs = np.asarray(rank_candidates_by_mask(m, prob, sel, 4))
+                    sel = [int(k) for k in adaptive.step(prob, tr, beta, cs, m[cs] >= 128)]
+                else:
+                    sel = [int(k) for k in adaptive.step(prob, tr, beta, m >= 128)]
             if C:
                 csel = rank_candidates_by_mask(m, prob, sel, max(C, people))
                 rec['masks'].append(m[sel])
@@ -105,7 +120,7 @@ def run_sequence(model, seq_dir, opt, device):
                 rec['cand_slots'].append(np.asarray(csel))
                 rec['all_support'].append(((m >= 128).sum((-1, -2)) > 300).mean(-1))
             else:
-                rec['masks'].append(m[:people])
+                rec['masks'].append(m[sel] if every else m[:people])
             rec['pose'].append(pose[sel]); rec['beta'].append(beta[sel]); rec['trans'].append(tr[sel])
             rec['presence'].append(prob[sel]); rec['slots'].append(np.asarray(sel))
             rec['all_presence'].append(prob); rec['all_trans'].append(tr)
@@ -155,9 +170,10 @@ def main():
     ap.add_argument('--config', type=Path, default=MODEL_CONFIG, help='model config')
     ap.add_argument('--views', nargs='+', default=['IOI_01', 'IOI_05', 'IOI_09', 'IOI_13'])
     ap.add_argument('--people', default='2', help="slots kept per frame (top-k presence + 3D NMS); 'auto' = from the sequence name")
-    ap.add_argument('--select', choices=['presence', 'track'], default='presence',
-                    help='track: causal slot tracking for one person (singles), see CausalSingleTracker')
-    ap.add_argument('--candidates', default='4',
+    ap.add_argument('--select', choices=['adaptive-k', 'presence', 'track'], default='adaptive-k',
+                    help='adaptive-k (default, thesis): Adaptive-K (multismpl.inference.adaptive_k), multi-person or one person; '
+                         'presence: top-k presence + 3D NMS; track: older causal one-person tracker (CausalSingleTracker)')
+    ap.add_argument('--candidates', default='0',
                     help="C mask-ranked candidates stored for Joint Candidate Tracking (multismpl.tto.run); 'auto' = people + 4, "
                          "at least 6; 0 = none (only the slot tracker can then be used)")
     ap.add_argument('--meta-dir', default=None, help='camera / global npz folder (default: per dataset)')

@@ -266,3 +266,29 @@ self / cross / FF，無 RoPE、無時間偏差），其餘參數與 ckpt19 同�
   - 改成混合 batch（這個 clip 原版 + 鏡像 + 3 個其他 clip）、lr ≤ 2e-6 跑 60 步：跨腳只進步 1～3 cm，訓練誤差多 3～11%。
 - 使用者決定拿掉。程式（`mirror_aug.py`、`sys_smpl_multi.py` 的 `mirror_prob`、mirror config）已刪除，
   備份在 session scratchpad 的 `removed_mirror/`（之後可能被清掉）。
+
+## Adaptive-K 與論文對齊的預設（2026-12-19）
+
+使用者要求：把論文的 Adaptive-K 加進 repo，**所有啟動 script / 指令的預設 = 論文流程**。論文數字當初是用 repo 外的
+wrapper 跑的（`12/18/thesis_rule/infer.py` monkeypatch 選人、`12/18/soft_mesh/soft_online.py` SoftTracker、
+`12/14/causal_mesh/shared_cost/shared_online.py` SharedTracker(1)、`camera_free_multi/background/fixed_fit.py` 固定軌跡）。
+- `multismpl/inference/adaptive_k.py`：`AdaptiveK(P)`（= SoftTracker，常數 W=6、NEAR .25、IOU .4、CONF .5、POOL .3；
+  拿掉恆為 arange(Q) 的 slots 參數）、`AdaptiveTop1()`（= SharedTracker(1)：presence ≥ .7 且離上次 ≤ .2 m 直接 Top-1，
+  否則 4 個 mask 候選上算成本）。
+- 推論預設：`mamma.py --select adaptive-k --candidates 0`（singles 自動用 AdaptiveTop1）、`harmony4d.py --select adaptive-k`
+  + `--views-json configs/harmony4d_views.json`（論文的 both-visible 視角，39 條；`none` = 舊的隨機）、
+  `chi3d.py --subject s03 --select adaptive-k`（現在也存 `all_*`）。都多存 `top_slots`（Adaptive-K 之前的 top-P）。
+- `tto.run` 預設 `--tracker fixed`（`tracking.tracks_from_fixed`：照推論選的順序，不做 JCT）。
+- 評分：三支 eval 多 `--joints {22,24}`，**預設 24**（論文 SMPL-24；mamma 是設 `proto.N_BODY`，protocols 沒動；鍵名仍叫 *22*，
+  json 多 `body_joints`）。`eval.chi3d --subject`（預設 s03）。CHI3D 推論有 `top_slots` 時，`--select top2nms` 不再假設存的就是 top-2。
+- `run_benchmark.sh` 預設論文流程，多寫 `eval_adaptive_k.json`（`--select stored`）；`TRACKER=jct` = 舊 JCT 流程、`LEGACY=1` 最舊
+  （兩者自動回到 SMPL-22、CHI3D s04、隨機 H4D 視角；`H4D_VIEWS=thesis` 可改用論文視角）。`run_markerless.sh` 同樣預設 Adaptive-K。
+- `configs/paths.yaml`（本機）checkpoint 改 `model_weight/4view/joint4v_hard_ep8.pt`。
+- 驗證（scratchpad `ak/`）：
+  - 規則：AdaptiveTop1 vs SharedTracker 在 singles 22 條真實快取 22,188 幀 0 差（也等於論文 single_top1 的 slots）；
+    AdaptiveK vs SoftTracker 合成 40 條 × 60 幀（2–4 人、鬼影、重複）0 差。
+  - 推論前綴（GPU）：Dance Basic_Whip / Improv05 各 150 幀，slots / pose / beta / trans / presence / masks 與論文 infer 逐位元相同。
+  - TTO `--tracker fixed` 跑論文 infer：dance 1、H4D 2、CHI3D 2、singles 1 條，pose / beta / anchor 逐位元相同。
+  - 評分（repo eval 讀論文 infer / fit）：Dance TTO 38.83 / 28.49、Adaptive-K 47.80 / 35.75；singles 40.35 / 30.66、49.44 / 36.56；
+    H4D nogate SMPL-24 35.99 / 28.05（PVE 44.07、Transl 43.4）、Adaptive-K 43.70 / 32.86 —— 全部 = 論文表。
+  - 測試 35 個全過（新 `tests/test_adaptive_k.py` 4 個）。vggt env 沒 pytest，用 scratchpad `ak/mini_pytest.py`。

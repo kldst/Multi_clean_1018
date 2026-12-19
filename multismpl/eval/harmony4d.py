@@ -22,7 +22,7 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 from multismpl.body.smplx_body import _get_smplx_model, set_smplx_model_root
-from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, feedforward_selection, load_smpl_jreg, load_smplx2smpl, smpl22_metrics
+from multismpl.eval.common import FF_SELECT, FF_SELECT_HELP, JOINTS_HELP, feedforward_selection, load_smpl_jreg, load_smplx2smpl, smpl22_metrics
 from multismpl.eval.protocols.common import PVE_MATCH_THRESH_MM
 from multismpl.eval.protocols.harmony4d import aggregate, pair_metrics
 from multismpl.paths import PATHS
@@ -31,6 +31,7 @@ from multismpl.paths import PATHS
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--kind', choices=['infer', 'fit', 'verts'], required=True)
+    ap.add_argument('--joints', type=int, choices=[22, 24], default=24, help=JOINTS_HELP)
     ap.add_argument('--pred-dir', type=Path, required=True)
     ap.add_argument('--infer-dir', type=Path, default=None, help='--kind fit: the inference folder (GT, cameras)')
     ap.add_argument('--out', type=Path, required=True)
@@ -103,7 +104,7 @@ def main():
                 matches = [(p, q) for p, q in zip(rows, cols) if cost[p, q] <= gate]
                 rec[mode]['fp'] += len(pv) - len(matches)
                 for p, q in matches:
-                    m = pair_metrics(pv[p], gv[q], pp[p], gp[q], jreg) | smpl22_metrics(pv[p], gv[q], smpl_jreg)
+                    m = pair_metrics(pv[p], gv[q], pp[p], gp[q], jreg) | smpl22_metrics(pv[p], gv[q], smpl_jreg, opt.joints)
                     rec[mode]['pairs'].append(m)
                     if mode == 'nogate':
                         per_act[act]['pairs'].append(m)
@@ -122,6 +123,7 @@ def main():
             out[m][k] = float(np.mean([q[k] for q in rec[m]['pairs']]))
     out['per_activity_nogate'] = {k: aggregate(v['pairs'], v['gt'], 0) for k, v in sorted(per_act.items())}
     opt.out.parent.mkdir(parents=True, exist_ok=True)
+    out['body_joints'] = f'SMPL-{opt.joints}'
     opt.out.write_text(json.dumps(out, indent=1))
     if opt.per_frame:
         opt.per_frame.write_text(json.dumps(frames))
@@ -129,7 +131,7 @@ def main():
         s = out[m]
         print(f"== {m:6s} clips {n}: MPJPE {s['mpjpe_mm']:.2f}  PA {s['pa_mpjpe_mm']:.2f}  PVE {s['pve_mm']:.2f}  "
               f"PA-PVE {s['pa_pve_mm']:.2f}  Transl {s['transl_mm']:.1f}  R {s['recall']:.1f}%  "
-              f"| SMPL-22 MPJPE {s['smpl22_mpjpe_mm']:.2f}  PA {s['smpl22_pa_mpjpe_mm']:.2f}", flush=True)
+              f"| SMPL-{opt.joints} MPJPE {s['smpl22_mpjpe_mm']:.2f}  PA {s['smpl22_pa_mpjpe_mm']:.2f}", flush=True)
 
 
 if __name__ == '__main__':

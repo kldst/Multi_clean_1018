@@ -22,13 +22,17 @@ def load_smpl_jreg():
     return np.asarray(r.todense() if hasattr(r, 'todense') else r, np.float32)
 
 
-def smpl22_metrics(pv_smpl, gv_smpl, smpl_jreg):
-    """SMPL-22 MPJPE / PA-MPJPE (mm) of one matched pair of SMPL-topology meshes (the MAMMA dance definition)."""
-    ps, gs = (smpl_jreg @ pv_smpl)[:22], (smpl_jreg @ gv_smpl)[:22]
+def smpl22_metrics(pv_smpl, gv_smpl, smpl_jreg, n=22):
+    """SMPL-22 MPJPE / PA-MPJPE (mm) of one matched pair of SMPL-topology meshes (the MAMMA dance definition).
+    n=24 (the thesis, --joints 24): all 24 SMPL joints incl. the two hand joints; the keys keep the name smpl22_*."""
+    ps, gs = (smpl_jreg @ pv_smpl)[:n], (smpl_jreg @ gv_smpl)[:n]
     ps, gs = ps - ps[0:1], gs - gs[0:1]
     return {'smpl22_mpjpe_mm': float(np.linalg.norm(ps - gs, axis=-1).mean() * 1000),
             'smpl22_pa_mpjpe_mm': float(np.linalg.norm(procrustes(ps, gs) - gs, axis=-1).mean() * 1000)}
 
+
+JOINTS_HELP = ('SMPL joints of the SMPL-N metric: 24 (default, thesis: all 24 SMPL joints) or 22 (MAMMA dance '
+               'definition, the older reported numbers). Key names stay *22*; the json field body_joints says which.')
 
 FF_SELECT = ('top2nms', 'stored')
 FF_SELECT_HELP = ("--kind infer (feed-forward score): 'top2nms' (default) = every frame keeps the 2 most present slots "

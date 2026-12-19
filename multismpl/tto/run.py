@@ -1,10 +1,12 @@
 """Step 2 of the pipeline: tracking + test-time optimisation for every sequence of an inference folder.
 
-  python -m multismpl.tto.run --infer <infer_dir> --out <fit_dir>          # every dataset: Joint Candidate Tracking + TTO
+  python -m multismpl.tto.run --infer <infer_dir> --out <fit_dir>          # thesis: the inference's Adaptive-K choice + TTO
+  python -m multismpl.tto.run --infer <infer_dir> --out <fit_dir> --tracker candidates  # Joint Candidate Tracking + TTO
   python -m multismpl.tto.run --infer <infer_dir> --out <fit_dir> --tracker slots      # legacy slot tracker
 
-Pipeline: the inference picks the top-k slots per frame (the network score) and stores C mask-ranked candidates;
-Joint Candidate Tracking links candidates into P person tracks (it may replace a wrongly picked slot); TTO fits them.
+Pipeline (thesis): the inference picks the P people per frame with Adaptive-K (multismpl.inference.adaptive_k) and
+stores their slots in a fixed order; TTO fits them as they are (--tracker fixed). The other trackers re-link the stored
+slots / candidates over time first.
 
 Input  <infer_dir>/<seq>.npz from multismpl.inference.{mamma,chi3d,harmony4d} (camera-0 gauge slots, masks,
        K, E; cand_* arrays for --tracker candidates).
@@ -24,10 +26,12 @@ import torch
 
 from multismpl.body.body_model import init_smplx
 from multismpl.tto.fit import SequenceFit
-from multismpl.tto.tracking import stats_json, tracks_from_candidates, tracks_from_slots
+from multismpl.tto.tracking import stats_json, tracks_from_candidates, tracks_from_fixed, tracks_from_slots
 
 
 def build_tracks(d, n, opt, dev):
+    if opt.tracker == 'fixed':
+        return tracks_from_fixed(d, n)
     if opt.tracker == 'candidates':
         if 'cand_trans' not in d:
             raise SystemExit('--tracker candidates needs an inference run with --candidates C')
@@ -48,9 +52,10 @@ def main():
     ap.add_argument('--max-frames', type=int, default=0, help='fit only the first N frames (debug)')
     ap.add_argument('--device', default='cuda')
     g = ap.add_argument_group('tracking')
-    g.add_argument('--tracker', choices=['slots', 'candidates'], default='candidates',
-                   help='candidates: Joint Candidate Tracking (JCT) over the stored mask candidates (default, every dataset); '
-                        'slots: legacy keep/swap Viterbi over the selected slots (the older reported numbers)')
+    g.add_argument('--tracker', choices=['fixed', 'slots', 'candidates'], default='fixed',
+                   help='fixed (default, thesis): keep the slots the inference selected (--select adaptive-k), track p = p-th '
+                        'selected slot in every frame; candidates: Joint Candidate Tracking (JCT) over the stored mask '
+                        'candidates; slots: legacy keep/swap Viterbi over the selected slots')
     g.add_argument('--people', type=int, default=0, help='candidates: number of people (default: slots stored per frame)')
     g.add_argument('--triangulation', choices=['plain', 'outlier'], default='outlier',
                    help='candidates: all-view DLT, or drop a view only when it is a clear leave-one-out outlier (> 100 px)')

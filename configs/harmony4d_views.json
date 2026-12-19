@@ -1,0 +1,236 @@
+{
+ "01_hugging_002_hugging": [
+  "cam07",
+  "cam11",
+  "cam15",
+  "cam19"
+ ],
+ "03_grappling2_025_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_028_grappling2": [
+  "cam01",
+  "cam11",
+  "cam10",
+  "cam14"
+ ],
+ "03_grappling2_030_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_031_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam08"
+ ],
+ "03_grappling2_032_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_033_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_034_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_035_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_036_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam08"
+ ],
+ "03_grappling2_037_grappling2": [
+  "cam01",
+  "cam11",
+  "cam14",
+  "cam10"
+ ],
+ "03_grappling2_038_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_039_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_040_grappling2": [
+  "cam12",
+  "cam14",
+  "cam20",
+  "cam18"
+ ],
+ "03_grappling2_041_grappling2": [
+  "cam05",
+  "cam11",
+  "cam15",
+  "cam19"
+ ],
+ "03_grappling2_042_grappling2": [
+  "cam01",
+  "cam02",
+  "cam03",
+  "cam05"
+ ],
+ "03_grappling2_043_grappling2": [
+  "cam01",
+  "cam20",
+  "cam17",
+  "cam10"
+ ],
+ "05_sword2_009_sword2": [
+  "cam18",
+  "cam07",
+  "cam01",
+  "cam17"
+ ],
+ "05_sword2_010_sword2": [
+  "cam03",
+  "cam08",
+  "cam15",
+  "cam16"
+ ],
+ "06_sword3_001_sword3": [
+  "cam16",
+  "cam18",
+  "cam08",
+  "cam09"
+ ],
+ "06_sword3_002_sword3": [
+  "cam08",
+  "cam15",
+  "cam20",
+  "cam03"
+ ],
+ "06_sword3_003_sword3": [
+  "cam08",
+  "cam17",
+  "cam18",
+  "cam03"
+ ],
+ "06_sword3_004_sword3": [
+  "cam03",
+  "cam06",
+  "cam16",
+  "cam12"
+ ],
+ "06_sword3_005_sword3": [
+  "cam08",
+  "cam18",
+  "cam03",
+  "cam14"
+ ],
+ "06_sword3_006_sword3": [
+  "cam03",
+  "cam19",
+  "cam11",
+  "cam12"
+ ],
+ "08_ballroom2_007_ballroom2": [
+  "cam01",
+  "cam02",
+  "cam04",
+  "cam07"
+ ],
+ "08_ballroom2_008_ballroom2": [
+  "cam01",
+  "cam02",
+  "cam04",
+  "cam07"
+ ],
+ "08_ballroom2_009_ballroom2": [
+  "cam02",
+  "cam04",
+  "cam11",
+  "cam15"
+ ],
+ "08_ballroom2_010_ballroom2": [
+  "cam01",
+  "cam02",
+  "cam04",
+  "cam07"
+ ],
+ "15_mma4_016_mma4": [
+  "cam06",
+  "cam16",
+  "cam13",
+  "cam11"
+ ],
+ "16_mma5_001_mma5": [
+  "cam02",
+  "cam04",
+  "cam06",
+  "cam07"
+ ],
+ "16_mma5_002_mma5": [
+  "cam01",
+  "cam03",
+  "cam08",
+  "cam09"
+ ],
+ "16_mma5_003_mma5": [
+  "cam01",
+  "cam03",
+  "cam04",
+  "cam07"
+ ],
+ "16_mma5_004_mma5": [
+  "cam06",
+  "cam05",
+  "cam13",
+  "cam11"
+ ],
+ "16_mma5_005_mma5": [
+  "cam02",
+  "cam06",
+  "cam05",
+  "cam09"
+ ],
+ "16_mma5_009_mma5": [
+  "cam13",
+  "cam11",
+  "cam10",
+  "cam19"
+ ],
+ "16_mma5_011_mma5": [
+  "cam02",
+  "cam04",
+  "cam06",
+  "cam07"
+ ],
+ "16_mma5_013_mma5": [
+  "cam06",
+  "cam16",
+  "cam13",
+  "cam11"
+ ],
+ "16_mma5_016_mma5": [
+  "cam06",
+  "cam09",
+  "cam19",
+  "cam14"
+ ]
+}
