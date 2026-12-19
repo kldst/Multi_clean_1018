@@ -91,6 +91,11 @@ def main():
     g.add_argument('--w-smooth', type=float, default=.01)
     g.add_argument('--n-cover', type=int, default=256, help='mask pixels sampled per view')
     g.add_argument('--n-vsub', type=int, default=1500, help='vertices used by the cover term')
+    g.add_argument('--mask-drop', type=float, default=.5,
+                   help='stage A ignores a view whose mask area < this x its running median (thesis 0.5; 0 = off, older numbers)')
+    g.add_argument('--mask-drop-win', type=int, default=101, help='frames of the running median for --mask-drop')
+    g.add_argument('--mask-drop-sym', action=argparse.BooleanOptionalAction, default=True,
+                   help='--mask-drop also for area > running median / mask-drop (sudden growth; thesis: on)')
     opt = ap.parse_args()
     opt.out.mkdir(parents=True, exist_ok=True)
     init_smplx()

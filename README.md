@@ -22,7 +22,9 @@ The same three steps run on every dataset (the thesis pipeline, the default of e
    most present slot while it stays near the previous choice, otherwise the closest of 4 mask-ranked candidates. No
    ground truth, no cameras.
 3. **TTO**: fits each chosen person's SMPL-X to its masks in all views over the whole sequence
-   (`multismpl.tto.run --tracker fixed`, the people exactly as Adaptive-K chose them).
+   (`multismpl.tto.run --tracker fixed`, the people exactly as Adaptive-K chose them). In the first stage (pelvis
+   only) a view is ignored for a person while its mask area suddenly halves or doubles against the running median
+   (`--mask-drop 0.5`, e.g. a mask swallowed by the other person during a hug); `--mask-drop 0` turns this off.
 
 Scores match predictions to the ground-truth people of each frame (the benchmark's protocol). The "Top-P" row is the
 network alone: per frame the P most present slots with 3D NMS (0.25 m), each GT person matched to the nearest one
@@ -39,10 +41,10 @@ Checkpoint `joint4v_hard_ep8.pt`, 4 views. SMPL-24 = all 24 SMPL joints (`--join
 
 | Benchmark | Metric | Top-P | Adaptive-K | + TTO |
 |---|---|---|---|---|
-| MAMMA Dance (18 seq., 2 people) | SMPL-24 | 47.77 / 35.73 | 47.80 / 35.75 | **38.83 / 28.49** |
+| MAMMA Dance (18 seq., 2 people) | SMPL-24 | 47.77 / 35.73 | 47.80 / 35.75 | **38.79 / 28.46** |
 | CHI3D s03 (not trained on) | H36M-14, 500 mm gate | 46.65 / 29.48 | 46.38 / 29.47 | **34.46 / 23.57** |
-| MAMMA singles (22 seq.) | SMPL-24 | 58.00 / 41.37 | 49.44 / 36.56 | **40.35 / 30.66** |
-| Harmony4D test (close interaction) | SMPL-24, no gate | 43.65 / 32.93 | 43.70 / 32.86 | **35.99 / 28.05** |
+| MAMMA singles (22 seq.) | SMPL-24 | 58.00 / 41.37 | 49.44 / 36.56 | **40.37 / 30.69** |
+| Harmony4D test (close interaction) | SMPL-24, no gate | 43.65 / 32.93 | 43.70 / 32.86 | **35.94 / 28.04** |
 
 Harmony4D uses one fixed set of 4 views per sequence (`configs/harmony4d_views.json`), the same for every method.
 Comparisons with other methods and the older checkpoint's numbers are in [docs/RESULTS.md](docs/RESULTS.md).

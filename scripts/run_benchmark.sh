@@ -4,7 +4,8 @@
 #   [VIEWS="IOI_01 IOI_03 ..."] (dance / singles camera list; default IOI_01/05/09/13) [INFER_ARGS="..."] (extra inference flags)
 # Default = the thesis pipeline: the inference chooses the P people of every frame with Adaptive-K
 #   (multismpl.inference.adaptive_k; singles: the one-person rule), TTO fits exactly those (multismpl.tto.run
-#   --tracker fixed). CHI3D: train/s03; Harmony4D: the fixed views of configs/harmony4d_views.json. Checkpoint:
+#   --tracker fixed; stage A ignores a view whose mask area suddenly halves or doubles, --mask-drop 0.5).
+#   CHI3D: train/s03; Harmony4D: the fixed views of configs/harmony4d_views.json. Checkpoint:
 #   configs/paths.yaml (thesis: joint4v_hard_ep8.pt). Metrics: SMPL-24 (--joints 24; CHI3D also H36M-14, 500 mm gate).
 # Scores written to $OUT:
 #   eval_network.json   Top-P: per frame top-2 slots + 3D NMS, nearest-GT matching (evaluators' --select top2nms)
@@ -34,13 +35,13 @@ SEL1="--people 1"                               # singles selection flags
 EV="--joints 24"; CH="";  H4=""
 if [ "$LEGACY" = 1 ]; then
     AK=0; SEL1="--people 1 --select track"; EV="--joints 22"; CH="--subject s04"; H4="--views-json none --select top2"
-    CAND="--candidates 0 --select presence"; TTO="--tracker slots"
+    CAND="--candidates 0 --select presence"; TTO="--tracker slots --mask-drop 0"
     [ "$DS" = singles ] && CAND="--candidates 0"
     [ "$DS" = chi3d ] && CAND="--candidates 0 --select top2nms"
-    [ "$DS" = harmony4d ] && CAND="--candidates 4" && TTO="--tracker candidates --triangulation outlier --up-axis z --up-shift 0.15 --no-prefer-consistent --no-keep-topk-pairs --min-presence-boost 0 --no-reacquire --no-per-person-smooth"
+    [ "$DS" = harmony4d ] && CAND="--candidates 4" && TTO="--tracker candidates --triangulation outlier --up-axis z --up-shift 0.15 --no-prefer-consistent --no-keep-topk-pairs --min-presence-boost 0 --no-reacquire --no-per-person-smooth --mask-drop 0"
 elif [ "$TRACKER" = jct ]; then
     AK=0; SEL1="--people 1 --select track"; EV="--joints 22"; CH="--subject s04"; H4="--views-json none --select top2"
-    CAND="--candidates 4 --select presence"; TTO="--tracker candidates --triangulation outlier --up-axis body"
+    CAND="--candidates 4 --select presence"; TTO="--tracker candidates --triangulation outlier --up-axis body --mask-drop 0"
     [ "$DS" = singles ] && CAND="--candidates 4"
     [ "$DS" = chi3d ] && CAND="--candidates 4 --select top2nms"
     [ "$DS" = harmony4d ] && CAND="--candidates 4"

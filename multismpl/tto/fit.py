@@ -81,6 +81,23 @@ class SequenceFit:
         self.chunks = [(s, min(n, s + opt.chunk)) for s in range(0, n, opt.chunk)]
         self.w_in = torch.ones(n, P, V, device=dev) * self.valid
         self.w_cov = self.w_in.clone()
+        self.w_stage_a = self.valid * self.mask_drop_keep(masks) if getattr(opt, 'mask_drop', 0.) > 0 else self.valid
+
+    def mask_drop_keep(self, masks):
+        """Stage-A view weight from the masks alone (thesis: mask_drop 0.5, symmetric): a view whose mask area leaves
+        [t, 1/t] x its running median over mask_drop_win frames (it suddenly shrinks, e.g. swallowed by another person's
+        mask, or suddenly grows) is turned off for that person; areas < 20 px never count; spread by a 15-frame average."""
+        from scipy.ndimage import median_filter
+        t = self.opt.mask_drop
+        a = (masks > 127).sum((-1, -2)).astype(np.float32)                                              # (n,P,V)
+        ref = median_filter(a, size=(getattr(self.opt, 'mask_drop_win', 101), 1, 1), mode='nearest')
+        bad = a < t * ref
+        if getattr(self.opt, 'mask_drop_sym', False):                                                    # also a sudden growth
+            bad |= a * t > ref
+        drop = torch.tensor((a >= 20) & bad, device=self.dev, dtype=torch.float32)
+        n = self.n
+        box = F.avg_pool1d(drop.reshape(n, -1).T[:, None], 15, 1, 7, count_include_pad=False)[:, 0, :n].T
+        return 1. - box.reshape(drop.shape)
 
     # ------------------------------------------------------------------------------------------------ helpers
     def decode(self, s, e):
@@ -194,6 +211,8 @@ class SequenceFit:
                 g['lr'] = lr
             if name in 'BC':
                 self.w_in, self.w_cov = self.reliability()
+            else:                                        # stage A: every valid view, minus mask-area outliers
+                self.w_in, self.w_cov = self.w_stage_a, self.w_stage_a
             for it in range(getattr(opt, iters_opt)):
                 def occ(s, e, uv, z):                    # occlusion map refreshed every 10 iterations
                     if it % 10 == 0 or (s, e) not in occ_cache:

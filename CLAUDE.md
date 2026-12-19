@@ -295,3 +295,18 @@ wrapper 跑的（`12/18/thesis_rule/infer.py` monkeypatch 選人、`12/18/soft_m
     H4D nogate SMPL-24 35.99 / 28.05（PVE 44.07、Transl 43.4）、Adaptive-K 43.70 / 32.86；CHI3D s03 H36M-14 門檻 500
     34.46 / 23.57（Transl 25.16）、Adaptive-K 46.38 / 29.47（Transl 283.65）—— 全部 = 論文表。
   - 測試 35 個全過（新 `tests/test_adaptive_k.py` 4 個）。vggt env 沒 pytest，用 scratchpad `ak/mini_pytest.py`。
+
+## 第一階段剪影面積檢查（mask-drop，2026-12-19，預設開）
+
+使用者決定論文和 code 都改用**對稱 0.5**。問題：H4D hugging_002 cam19 藍色人的 mask 吃掉橘色人（6825 → ~300 px），
+第一階段（只動骨盆、所有視角權重 1）把橘色拉離 GT 40–54 cm。在第一階段前就算 reliability 會讓 Dance 變差（38.83 → 40.93），所以改成只看面積。
+- `fit.SequenceFit.mask_drop_keep`：面積 < t × 101 幀中位數，或（sym）面積 × t > 中位數 → 第一階段該人該視角權重 0；
+  < 20 px 不算；15 幀平均。只影響第一階段，B / C 仍用 reliability。
+- `tto.run`：`--mask-drop 0.5`、`--mask-drop-sym`（預設開）、`--mask-drop-win 101`；`--mask-drop 0` = 舊行為（逐位元同舊）。
+  `run_benchmark.sh` 的 `TRACKER=jct` / `LEGACY=1`、`run_markerless.sh TRACKER=jct` 自動加 `--mask-drop 0`。
+  直接建 `SequenceFit` 而 opt 沒有 `mask_drop`（例如 tests 的 SimpleNamespace）時是關的。
+- 結果（研究版 1018 的實驗，12/19/tto_maskdrop/sweep/sym0.5；README 與論文表已更新）：Dance 38.83 → 38.79 / 28.46（高重疊 39.20 → 39.15）、
+  CHI3D 34.46 / 23.57 不變（Transl 25.16 → 25.13）、Singles 40.35 → 40.37 / 30.69、H4D SMPL-24 nogate 35.99 → 35.94 / 28.04（PVE 44.00、Transl 42.86）；
+  擁抱片段橘色人 f40–65 40.6 → 4.2 cm。單側 0.5 幾乎相同；0.3 / 0.4 只修好一半；0.6 / 0.7 擁抱 3.1 cm；單側 0.7 Dance 38.84（高重疊 39.25），沒有比 0.5 好。
+- 驗證：repo 預設（不加 flag）跑 H4D hugging_002、Dance Basic_Whip、CHI3D Hug_7、singles Stepper_50049 的 TTO，與 sym0.5 實驗逐位元相同。
+- 測試：`tests/test_adaptive_k.py::test_mask_drop_turns_off_a_swallowed_or_bloated_view`（共 36 個全過）。

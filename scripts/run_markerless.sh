@@ -11,7 +11,7 @@ DEVICE=${DEVICE:-cuda}
 SEQ=${*:+--sequences $*}
 cd "$H"
 SEL="--select adaptive-k --candidates 0"; TTO="--tracker fixed"
-[ "${TRACKER:-}" = jct ] && SEL="--select presence --candidates auto" && TTO="--tracker candidates"
+[ "${TRACKER:-}" = jct ] && SEL="--select presence --candidates auto" && TTO="--tracker candidates --mask-drop 0"
 "$PY" -W ignore -m multismpl.inference.mamma --dataset markerless --people auto $SEL $SEQ \
     --device $DEVICE --out "$OUT/infer"
 "$PY" -W ignore -m multismpl.tto.run --infer "$OUT/infer" --out "$OUT/fit" $TTO $SEQ --device $DEVICE

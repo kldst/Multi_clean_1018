@@ -74,3 +74,23 @@ def test_tracks_from_fixed_keeps_the_order():
     tr = tracks_from_fixed(d, n)
     assert (tr.perm == np.arange(P)).all() and not tr.ambiguous.any() and not tr.missing.any()
     np.testing.assert_allclose(tr.pelvis, d['trans'], atol=1e-6)        # camera 0 = world here
+
+
+def test_mask_drop_turns_off_a_swallowed_or_bloated_view():
+    """Stage-A mask-area check (multismpl.tto.fit.SequenceFit.mask_drop_keep): a view whose mask suddenly shrinks
+    below half of its running median is turned off; with the symmetric check also one that suddenly doubles."""
+    from types import SimpleNamespace
+    import torch
+    from multismpl.tto.fit import SequenceFit
+    n, P, V = 60, 1, 3
+    masks = np.zeros((n, P, V, G, G), np.uint8)
+    masks[..., 8:24, 8:24] = 255                                    # 256 px in every view
+    masks[30, 0, 1] = 0
+    masks[30, 0, 1, 8:14, 8:24] = 255                               # view 1 shrinks to 96 px at frame 30
+    masks[45, 0, 2, 2:30, 2:30] = 255                               # view 2 grows to 784 px at frame 45
+    for sym, grown_off in ((False, False), (True, True)):
+        me = SimpleNamespace(opt=SimpleNamespace(mask_drop=.5, mask_drop_win=101, mask_drop_sym=sym), dev='cpu', n=n)
+        keep = SequenceFit.mask_drop_keep(me, masks).numpy()
+        assert keep[30, 0, 1] < 1 and keep[30, 0, 0] == 1           # only the shrunk view, spread over nearby frames
+        assert keep[0, 0, 1] == 1 and keep[29, 0, 1] < 1 and keep[38, 0, 1] == 1
+        assert (keep[45, 0, 2] < 1) == grown_off
