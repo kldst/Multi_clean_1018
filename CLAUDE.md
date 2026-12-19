@@ -287,8 +287,11 @@ wrapper 跑的（`12/18/thesis_rule/infer.py` monkeypatch 選人、`12/18/soft_m
 - 驗證（scratchpad `ak/`）：
   - 規則：AdaptiveTop1 vs SharedTracker 在 singles 22 條真實快取 22,188 幀 0 差（也等於論文 single_top1 的 slots）；
     AdaptiveK vs SoftTracker 合成 40 條 × 60 幀（2–4 人、鬼影、重複）0 差。
-  - 推論前綴（GPU）：Dance Basic_Whip / Improv05 各 150 幀，slots / pose / beta / trans / presence / masks 與論文 infer 逐位元相同。
+  - 推論前綴（GPU）：Dance Basic_Whip / Improv05 各 150 幀、H4D hugging_002 全 301 幀、CHI3D Grab 10 / Hug 6 / Hug 7 全序列，
+    slots / pose / beta / trans / presence / masks 與論文 infer 逐位元相同；singles Stepper_50049 / WalkGreenChair_50048 各 400 幀
+    slots / pose / beta / trans / presence 相同，masks uint8 差 ≤ 1（論文 singles 的 mask 是另一支程式存的）、二值化（≥128）相同 → TTO 相同。
   - TTO `--tracker fixed` 跑論文 infer：dance 1、H4D 2、CHI3D 2、singles 1 條，pose / beta / anchor 逐位元相同。
   - 評分（repo eval 讀論文 infer / fit）：Dance TTO 38.83 / 28.49、Adaptive-K 47.80 / 35.75；singles 40.35 / 30.66、49.44 / 36.56；
-    H4D nogate SMPL-24 35.99 / 28.05（PVE 44.07、Transl 43.4）、Adaptive-K 43.70 / 32.86 —— 全部 = 論文表。
+    H4D nogate SMPL-24 35.99 / 28.05（PVE 44.07、Transl 43.4）、Adaptive-K 43.70 / 32.86；CHI3D s03 H36M-14 門檻 500
+    34.46 / 23.57（Transl 25.16）、Adaptive-K 46.38 / 29.47（Transl 283.65）—— 全部 = 論文表。
   - 測試 35 個全過（新 `tests/test_adaptive_k.py` 4 個）。vggt env 沒 pytest，用 scratchpad `ak/mini_pytest.py`。
