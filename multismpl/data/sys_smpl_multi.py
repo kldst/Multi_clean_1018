@@ -100,6 +100,18 @@ class SysSMPLMultiDataset(BaseDataset):
         # to max_num_people -- truncation leaves visible people unlabelled.
         # None keeps every frame.
         max_visible_people: Optional[int] = None,
+        # Per sample, after view selection and any crop: a person whose 24 body joints
+        # are in-frame AND annotated visible in fewer than this many joints in EVERY
+        # selected view is removed from the GT of this frame (has_smpl = 0 -> not a
+        # Hungarian target, its slot is trained as "no person"). Works on every
+        # source (no mask_pixels needed). Partially cut-off people (>= this many joints
+        # in some view) keep full 3D supervision; their off-image joints only lose the
+        # 2D term of that view, as before. ON by default since 2026-12-24 (user choice):
+        # 13 = drop people with <= 12 visible joints in every selected view, the same
+        # 12-joint line view_selection visible_people uses to count a person as in a
+        # view. Without crops this removes 0.13% (MAMMA 518) / 0.007% (378) of the
+        # person-frames (full GT count over every training clip). None = off.
+        min_visible_joints: Optional[int] = 13,
         # Aspect ratio (height / width) the compose cache was written at. The
         # cache is already cropped and resized offline, so the loader cannot
         # change its shape: 1.0 = 518x518, 0.73 = 378x518 (H x W, the
@@ -172,6 +184,9 @@ class SysSMPLMultiDataset(BaseDataset):
         )
         self.max_visible_people = (
             int(max_visible_people) if max_visible_people is not None else None
+        )
+        self.min_visible_joints = (
+            int(min_visible_joints) if min_visible_joints is not None else None
         )
         if self.repeat_factor < 1:
             raise ValueError("repeat_factor must be >= 1")
@@ -1622,6 +1637,13 @@ class SysSMPLMultiDataset(BaseDataset):
         smpl_joints2d = np.stack(smpl_joints2d_list, axis=0).astype(np.float32)
         smpl_joints3d_world = np.stack(smpl_joints3d_world_list, axis=0).astype(np.float32)
         confidences = np.asarray(confidences, dtype=np.float32)
+        if self.min_visible_joints is not None and person_count > 0:
+            # confidences (S, P, 24): in-frame test x visible_in_view, per selected view.
+            best_view = (confidences[:, :person_count] > 0.5).sum(-1).max(0)
+            unseen = (has_smpl[:person_count] > 0.5) & (best_view < self.min_visible_joints)
+            if unseen.any():
+                has_smpl[:person_count][unseen] = 0.0
+                self.dropped_unseen_people = getattr(self, "dropped_unseen_people", 0) + int(unseen.sum())
 
         batch = {
             "seq_name": "syssmpl_multi_" + seq_name,

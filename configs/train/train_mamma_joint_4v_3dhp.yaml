@@ -1,0 +1,517 @@
+# 3DHP (2026-12-24, user request): = train_mamma_joint_4v_ep9lr (full resume of mamma_joint_4v_hard checkpoint_8.pt,
+# epochs 9-13 at the CONSTANT ep8->ep9 lr heads 5.2e-7 / rel_bias 2.6e-6 / aggregator 6.1e-8, hard-sample weighting on)
+# PLUS MPI-INF-3DHP as a 4th training source:
+#   * subjects S1-S7 only (14 sequences); S8 is held out for testing (sequence_include on the compose sequence names)
+#   * not every frame: a T=3 clip starts every mpi3dhp_clip_stride (10) frames, as in the earlier Multi_SMPL_Temporal
+#     3DHP runs (S1-S7 have ~115k frames -> ~11.5k clips)
+#   * 15% of the training steps (dataset_weights [auto, auto, 0.15, 0.15]: MAMMA 518 + 378 share 70%, Harmony4D 15%,
+#     3DHP 15%; one epoch is still "MAMMA clips seen about once", so an epoch gets ~1.2x the steps of ep9lr)
+#   * GT = NeuralAnnot SMPL-X fits, gender "neutral" (same SMPL-X neutral body model as MAMMA / Harmony4D),
+#     8 VNect cameras [0,1,2,4,5,6,7,8], 4 views picked per clip by view_selection visible_people
+#   * no fit-quality filter (the loader has none; 34 of 131,592 frames were flagged as blown fits)
+# On another machine (e.g. NCHC) override the data roots, e.g. mpi3dhp_compose_root=/work/crayon715/mpi_inf_3dhp_compose.
+#   torchrun --nproc_per_node 2 -m multismpl.train.launch --config train_mamma_joint_4v_3dhp
+#
+data:
+  train:
+    _target_: multismpl.data.dynamic_dataloader.DynamicTorchDataset
+    num_workers: ${num_workers}
+    max_img_per_gpu: ${max_img_per_gpu}
+    shuffle: true
+    pin_memory: false
+    common_config:
+      fix_img_num: -1
+      fix_aspect_ratio: 1.0
+      load_track: false
+      track_num: 1024
+      training: true
+      inside_random: false
+      img_size: ${img_size}
+      patch_size: ${patch_size}
+      rescale: true
+      rescale_aug: false
+      landscape_check: false
+      # Depth/point heads and losses are disabled in this experiment, so do not
+      # allocate zero depth maps or derive dense camera/world point tensors.
+      emit_dense_geometry: false
+      debug: false
+      get_nearby: false
+      img_nums:
+      - 4
+      - 4
+      max_img_per_gpu: 48
+      allow_duplicate_img: false
+      fixed_view_sampling: false
+      include_metadata: false
+      repeat_batch: false
+      augs:
+        cojitter: true
+        cojitter_ratio: 0.3
+        scales: null
+        aspects:
+        - 1.0
+        - 1.0
+        color_jitter:
+          brightness: 0.5
+          contrast: 0.5
+          saturation: 0.5
+          hue: 0.1
+          p: 0.9
+        gray_scale: false
+        gau_blur: false
+      use_temporal_training: ${temporal_training.enabled}
+      temporal_clip_length: ${temporal_training.clip_length}
+      temporal_clip_stride: ${temporal_training.clip_stride}
+    dataset:
+      _target_: multismpl.data.composed_dataset.ComposedDataset
+      dataset_configs:
+      - _target_: multismpl.data.sys_smpl_multi.SysSMPLMultiDataset
+        split: train
+        # The compact cache is the only data source used on this path. These two
+        # roots remain required by the common MAMMA loader API.
+        SysSMPL_DIR: ${mamma_compose_root}
+        SysSMPL_ANNOTATION_DIR: ${mamma_compose_root}
+        max_num_people: 6
+        min_num_images: 8
+        emit_landmarks: false
+        emit_contact: false
+        emit_person_mask: true
+        person_mask_stride: 1
+        max_sequences: ${debug_max_sequences}
+        max_frames_per_sequence: ${debug_max_frames_per_sequence}
+        compose_cache_root: ${mamma_compose_root}
+        prefer_compose_cache: true
+        # The converter reports ten corrupt raw views and correctly withheld
+        # compose_complete.json. Independently, 1,135 manifest frames have fewer
+        # than eight views; min_num_images filters all of them, leaving 49,562
+        # usable frames rather than weakening the eight-view training contract.
+        require_complete_compose_cache: false
+        val_sequence_fraction: 0.0
+        split_seed: ${split_seed}
+        compose_aspect_ratio: 1.0          # 518x518
+        view_selection: visible_people
+      - _target_: multismpl.data.sys_smpl_multi.SysSMPLMultiDataset
+        split: train
+        SysSMPL_DIR: ${mamma_compose_378_root}
+        SysSMPL_ANNOTATION_DIR: ${mamma_compose_378_root}
+        max_num_people: 6
+        min_num_images: 8
+        emit_landmarks: false
+        emit_contact: false
+        emit_person_mask: true
+        person_mask_stride: 1
+        max_sequences: ${debug_max_sequences}
+        max_frames_per_sequence: ${debug_max_frames_per_sequence}
+        compose_cache_root: ${mamma_compose_378_root}
+        prefer_compose_cache: true
+        # Still being downloaded: only sequences whose manifest.pkl exists at startup are used.
+        require_complete_compose_cache: false
+        val_sequence_fraction: 0.0
+        split_seed: ${split_seed}
+        compose_aspect_ratio: 0.73         # 378x518 (H x W): int(518 * 0.73) = 378 = 27 patches
+        view_selection: visible_people
+      - _target_: multismpl.data.sys_smpl_multi.SysSMPLMultiDataset
+        split: train
+        SysSMPL_DIR: ${harmony4d_compose_root}
+        SysSMPL_ANNOTATION_DIR: ${harmony4d_compose_root}
+        max_num_people: 6
+        min_num_images: 8
+        emit_landmarks: false
+        emit_contact: false
+        emit_person_mask: true
+        person_mask_stride: 1
+        compose_cache_root: ${harmony4d_compose_root}
+        prefer_compose_cache: true
+        require_complete_compose_cache: true
+        val_sequence_fraction: ${val_sequence_fraction}
+        split_seed: ${split_seed}
+        max_sequences: ${debug_max_sequences}
+        max_frames_per_sequence: ${debug_max_frames_per_sequence}
+        compose_aspect_ratio: 1.0          # 518x518
+        temporal_clip_stride: ${harmony4d_clip_stride}
+        view_selection: visible_people
+      # MPI-INF-3DHP train subjects S1-S7 (real, single person, 8 cameras); one clip every mpi3dhp_clip_stride frames.
+      - _target_: multismpl.data.sys_smpl_multi.SysSMPLMultiDataset
+        split: train
+        SysSMPL_DIR: ${mpi3dhp_compose_root}
+        SysSMPL_ANNOTATION_DIR: ${mpi3dhp_compose_root}
+        max_num_people: 6
+        min_num_images: 8
+        emit_landmarks: false
+        emit_contact: false
+        emit_person_mask: true
+        person_mask_stride: 1
+        compose_cache_root: ${mpi3dhp_compose_root}
+        prefer_compose_cache: true
+        require_complete_compose_cache: true
+        val_sequence_fraction: 0.0
+        split_seed: ${split_seed}
+        max_sequences: ${debug_max_sequences}
+        max_frames_per_sequence: ${debug_max_frames_per_sequence}
+        compose_aspect_ratio: 1.0          # 518x518
+        temporal_clip_stride: ${mpi3dhp_clip_stride}
+        sequence_include: ${mpi3dhp_train_subjects}
+        view_selection: visible_people
+    # One source per batch, each at its native resolution; null = auto (share the rest by clip count).
+    source_pure_batches: true
+    dataset_weights: ${dataset_weights}
+    steps_per_epoch: ${steps_per_epoch}
+  val:
+    _target_: multismpl.data.dynamic_dataloader.DynamicTorchDataset
+    num_workers: ${num_workers}
+    max_img_per_gpu: ${max_img_per_gpu}
+    shuffle: false
+    pin_memory: false
+    common_config:
+      fix_img_num: -1
+      fix_aspect_ratio: 1.0
+      load_track: false
+      track_num: 1024
+      training: false
+      inside_random: false
+      img_size: ${img_size}
+      patch_size: ${patch_size}
+      rescale: true
+      rescale_aug: false
+      landscape_check: false
+      emit_dense_geometry: false
+      debug: false
+      get_nearby: false
+      img_nums:
+      - 4
+      - 4
+      allow_duplicate_img: false
+      fixed_view_sampling: true
+      include_metadata: false
+      augs:
+        cojitter: false
+        cojitter_ratio: 0.5
+        scales: null
+        aspects:
+        - 1.0
+        - 1.0
+        color_jitter: null
+        gray_scale: false
+        gau_blur: false
+      use_temporal_training: ${temporal_training.enabled}
+      temporal_clip_length: ${temporal_training.clip_length}
+      temporal_clip_stride: ${temporal_training.clip_stride}
+    dataset:
+      _target_: multismpl.data.composed_dataset.ComposedDataset
+      dataset_configs:
+      - _target_: multismpl.data.sys_smpl_multi.SysSMPLMultiDataset
+        split: val
+        SysSMPL_DIR: ${harmony4d_compose_root}
+        SysSMPL_ANNOTATION_DIR: ${harmony4d_compose_root}
+        max_num_people: 6
+        min_num_images: 8
+        emit_landmarks: false
+        emit_contact: false
+        emit_person_mask: true
+        person_mask_stride: 1
+        compose_cache_root: ${harmony4d_compose_root}
+        prefer_compose_cache: true
+        require_complete_compose_cache: true
+        val_sequence_fraction: ${val_sequence_fraction}
+        split_seed: ${split_seed}
+        max_sequences: ${debug_val_max_sequences}
+        max_frames_per_sequence: ${debug_val_max_frames_per_sequence}
+exp_name: mamma_joint_4v_3dhp
+# ---- source mix ------------------------------------------------------------------------------------------------------
+# [mamma 518x518, mamma 378x518, harmony4d, mpi-inf-3dhp]; null = auto. Harmony4D 15% and 3DHP 15% of steps,
+# MAMMA the remaining 70% split by size.
+dataset_weights: [null, null, 0.15, 0.15]
+# null: one epoch = the MAMMA clips seen about once each.
+steps_per_epoch: null
+# Harmony4D clip start stride in frames (T=3 clips; 3 = back-to-back, 5 = a clip every 5 frames).
+harmony4d_clip_stride: 5
+# ---- local paths --------------------------------------------------------------------------------------------------
+mamma_compose_root: /mnt/train-data-4-hdd/yian/Multi_SMPL/yian/mamma_compose                 # MAMMA synthetic, compose format
+mamma_compose_378_root: /mnt/train-data-4-hdd/yian/Multi_SMPL/yian/mamma_compose_518x378     # MAMMA synthetic, 378x518 compose
+harmony4d_compose_root: /mnt/train-data-4-hdd/yian/Multi_SMPL/yian/mamma_harmony4d_compose   # Harmony4D train, SMPL-X compose format
+mpi3dhp_compose_root: /mnt/train-data-3-hdd/yian/mpi_inf_3dhp_compose                        # MPI-INF-3DHP train, NeuralAnnot SMPL-X compose
+# A T=3 clip starts every 10 frames (3DHP is 25/50 fps and nearly static between neighbouring frames).
+mpi3dhp_clip_stride: 10
+# Substring match on the compose sequence names (S1_Seq1 ... S8_Seq2): train S1-S7, hold out S8.
+mpi3dhp_train_subjects: [S1_, S2_, S3_, S4_, S5_, S6_, S7_]
+smplx_model_dir: /mnt/train-data-4-hdd/yian/Multi_SMPL/yian/smplx_models                     # <dir>/{neutral,female,male}/model.pkl
+# Initialisation. Default: the pretrained VGGT-1B checkpoint (aggregator + camera head; its depth-head DPT trunk also
+# initialises the person-mask trunk); the SMPL and mask heads start from scratch. To fine-tune a trained model
+# instead, point init_checkpoint at it (e.g. /mnt/train-data-4-hdd/yian/Multi_SMPL/yian/model/nano4_4v/checkpoint_19.pt).
+init_checkpoint: /mnt/train-data-4-hdd/yian/Multi_SMPL/yian/model/nano4_4v/checkpoint_19.pt
+# --------------------------------------------------------------------------------------------------------------------
+debug_max_sequences: null
+debug_max_frames_per_sequence: null
+debug_val_max_sequences: null
+debug_val_max_frames_per_sequence: null
+temporal_training:
+  enabled: true
+  clip_length: 3
+  # Overlap clips so every adjacent-frame boundary receives temporal supervision.
+  clip_stride: 3
+  loss_type: l1
+  pose_order: 2
+  beta_order: 1
+  mesh_translate_order: 2
+  # Keep the existing local-pose smoother root-free. Root motion is supervised
+  # separately below on relative SO(3) rotations, so genuine turns are preserved.
+  exclude_root: true
+  # Local pose and pelvis translation: match the GT motion (relative rotation /
+  # acceleration of the GT) instead of pushing the prediction's own motion to 0.
+  pose_use_gt_motion: true
+  mesh_translate_use_gt_motion: true
+  root_rotation_order: 1
+  root_rotation_loss_type: l1
+  weight_pose: 0.05
+  weight_beta: 0.01
+  weight_mesh_translate: 0.05
+  weight_root_rotation: 0.02
+img_size: 518
+# DataLoader workers per rank (2 ranks x 3 workers; keep CPU use around 20 cores on the shared server)
+num_workers: 3
+seed_value: 42
+accum_steps: 1
+scale_by_extrinsics: false
+patch_size: 14
+# quick 10-batch val after every epoch 9-12 (the trainer skips the last epoch)
+val_epoch_freq: 1
+enable_val: true
+# 4 views x T=3 = 12 images per clip -> 5 clips per GPU. Measured (96 GB, aggregator unfrozen): 518x518 4 clips
+# 65.4 GB, 6 clips 91.3 GB (too close); 378x518 6 clips 70.4 GB. 5 clips ~78 GB on the 518x518 batches.
+max_img_per_gpu: 60
+limit_train_batches: null
+limit_val_batches: 10
+logging:
+  log_dir: logs/${exp_name}
+  use_wandb: true
+  log_visuals: false
+  log_freq: 1
+  log_level_primary: INFO
+  log_level_secondary: WARNING
+  all_ranks: false
+  tensorboard_writer:
+    _target_: multismpl.train.utils.tb_writer.TensorBoardLogger
+    path: ${logging.log_dir}/tensorboard
+  wandb_writer:
+    _target_: multismpl.train.utils.wandb_logger.WandbLogger
+    path: ${logging.log_dir}/wandb
+    project: vggt_multi
+    entity: null
+    name: ${exp_name}
+    mode: online
+    resume: null
+  scalar_keys_to_log:
+    train:
+      keys_to_log:
+      - loss_objective
+      - loss_camera
+      - loss_T
+      - loss_R
+      - loss_FL
+      - loss_smpl
+      - loss_smpl_losses
+      - loss_mesh_translate
+      - loss_smpl_presence
+      - loss_smpl_joints2d
+      - loss_smpl_joints3d
+      - loss_smpl_vertices
+      - loss_smpl_temporal_pose
+      - loss_smpl_temporal_beta
+      - loss_smpl_temporal_mesh_translate
+      - loss_smpl_temporal_root_rotation
+      - loss_mask
+      - mask_soft_iou
+      - hungarian_mask_cost
+      - hungarian_presence_cost
+      - smpl_presence_positive_prob_mean
+      - smpl_hard_weight_max
+      - smpl_hard_weight_min
+      - smpl_hard_pose_err_mean
+    val:
+      keys_to_log:
+      - loss_objective
+      - loss_camera
+      - loss_T
+      - loss_R
+      - loss_FL
+      - loss_smpl
+      - loss_smpl_losses
+      - loss_mesh_translate
+      - loss_smpl_presence
+      - loss_smpl_joints2d
+      - loss_smpl_joints3d
+      - loss_smpl_vertices
+      - loss_smpl_temporal_pose
+      - loss_smpl_temporal_beta
+      - loss_smpl_temporal_mesh_translate
+      - loss_smpl_temporal_root_rotation
+      - loss_mask
+      - mask_soft_iou
+      - hungarian_mask_cost
+      - hungarian_presence_cost
+      - smpl_presence_positive_prob_mean
+checkpoint:
+  save_dir: logs/${exp_name}/ckpts
+  save_freq: 1
+  # every epoch: checkpoint_9..13 at ~14.4 GB each = ~72 GB (353 GB free on 2026-12-23)
+  save_step_freq: 0
+  # 2026-12-12 user choice: continue mamma_joint_4v_ft from the end of epoch 3 (model + AdamW + scaler + steps),
+  # epochs 4-9 with hard-sample weighting on; the cosine lr keeps following the same 10-epoch curve.
+  # After a crash: resume_checkpoint_path=logs/mamma_joint_4v_3dhp/ckpts/checkpoint.pt (also end-of-epoch).
+  resume_checkpoint_path: /mnt/train-data-4-hdd/yian/Multi_SMPL/yian/Multi_clean_1018/logs/mamma_joint_4v_hard/ckpts/checkpoint_8.pt
+  strict: true
+  load_aggregator_only: false
+  load_model_only: false
+  # checkpoint_3.pt was written after epoch 3 finished -> start at epoch 4, not 3 again
+  resume_completed_epoch: true
+  # checkpoint_19 already has a trained mask trunk; nothing to copy from a depth head.
+  init_mask_trunk_from_depth: null
+loss:
+  _target_: multismpl.train.loss.MultitaskLoss
+  smplx_model_dir: ${smplx_model_dir}
+  camera:
+    weight: 5.0
+    loss_type: l1
+  depth: null
+  smpl:
+    weight: 1.0
+    loss_type: l1
+    loss_type_joints2d: l1
+    loss_type_joints3d: l1
+    weight_pose: 1.0
+    weight_global_orient: 0.0
+    weight_beta: 0.001
+    init_w: 1.0
+    weight_joints2d: 1.0
+    weight_joints3d: 1.0
+    weight_vertices: 1.5
+    # per-person weights from the body-pose error, larger error -> larger weight (see header)
+    hard_sample_weighting:
+      enabled: true
+      alpha: 1.0
+      w_min: 0.25
+      w_max: 3.0
+    use_temporal_training: ${temporal_training.enabled}
+    weight_temporal_pose: ${temporal_training.weight_pose}
+    weight_temporal_beta: ${temporal_training.weight_beta}
+    weight_temporal_mesh_translate: ${temporal_training.weight_mesh_translate}
+    weight_temporal_root_rotation: ${temporal_training.weight_root_rotation}
+    temporal_pose_order: ${temporal_training.pose_order}
+    temporal_beta_order: ${temporal_training.beta_order}
+    temporal_mesh_translate_order: ${temporal_training.mesh_translate_order}
+    temporal_loss_type: ${temporal_training.loss_type}
+    temporal_exclude_root: ${temporal_training.exclude_root}
+    temporal_pose_use_gt_motion: ${temporal_training.pose_use_gt_motion}
+    temporal_mesh_translate_use_gt_motion: ${temporal_training.mesh_translate_use_gt_motion}
+    temporal_root_rotation_order: ${temporal_training.root_rotation_order}
+    temporal_root_rotation_loss_type: ${temporal_training.root_rotation_loss_type}
+    weight_trans: 0.0
+    weight_mesh_translate: 2.0
+    weight_presence: 0.5
+    presence_loss_type: focal
+    presence_focal_alpha: null
+    presence_focal_gamma: 2.0
+    weight_landmark: 0.0
+    weight_landmark_vis: 0.0
+    weight_contact: 0.0
+    weight_floor_contact: 0.0
+    weight_mask: 1.0
+    use_gt: false
+    joints2d_use_gt_camera: true
+    # true: the 2D reprojection uses the batch's own K / E instead of the FoV pose-encoding round trip (which puts
+    # the principal point at the image centre and leaves a ~1 px floor). Camera loss / camera head unaffected.
+    joints2d_direct_gt_camera: true
+    # Drop a joint from the 2D loss when its predicted projection is > 3 (normalised; in-image is [-1, 1]): a pelvis
+    # depth near 0 makes u = fx X / z explode (ckpt19 already shows |u| ~ 1e6 on a few joints). mesh_translate still
+    # pulls those back. Matters now that the 2D loss has a gradient (the clamp bug is fixed).
+    joints2d_max_norm: 3.0
+    normalize_cam: true
+    use_mamma: true
+    use_hungarian: true
+    hungarian_cost_pose_weight: 1.0
+    hungarian_cost_beta_weight: 0.1
+    hungarian_cost_trans_weight: 0.0
+    hungarian_cost_mesh_trans_weight: 0.3
+    hungarian_cost_presence_weight: 0.05
+    hungarian_cost_mask_weight: 1.0
+    hungarian_mask_cost_grid: 32
+  track: null
+optim:
+  param_group_modifiers: false
+  optimizer:
+    _target_: torch.optim.AdamW
+    lr: 5.2e-07
+    weight_decay: 0.0
+  # Original recipe: aggregator frozen. To train it too, set this to [] -- measure the memory first with
+  # scripts/measure_train_vram.py and lower max_img_per_gpu if it does not fit.
+  frozen_module_names: []
+  amp:
+    enabled: true
+    amp_dtype: bfloat16
+  gradient_clip:
+    _target_: multismpl.train.utils.gradient_clip.GradientClipper
+    configs:
+    - module_name:
+      - aggregator
+      max_norm: 1.0
+      norm_type: 2
+    - module_name:
+      - camera
+      max_norm: 1.0
+      norm_type: 2
+    - module_name:
+      - smpl
+      max_norm: 1.0
+      norm_type: 2
+    - module_name:
+      - person_mask_head
+      max_norm: 1.0
+      norm_type: 2
+  options:
+    lr:
+    - scheduler:
+        _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+        value: 5.2e-07
+    - scheduler:
+        _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+        value: 2.6e-06
+      param_names:
+      - '*smpl_multi_query_trans_rot_head*rel_bias*'
+    - scheduler:
+        _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+        value: 6.1e-08
+      param_names:
+      - '*aggregator*'
+    weight_decay:
+    - scheduler:
+        _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+        value: 0.0
+# epochs 9-13 (5 more) on top of the finished 0-8 (hard checkpoint_8.pt); lr constant (see header)
+max_epochs: 14
+model:
+  # Architecture of the released checkpoint (configs/model_nano4.yaml); see multismpl/model/multismpl.py.
+  _target_: multismpl.model.multismpl.MultiSMPL
+  # The temporal path folds T into the batch axis. Chunk the full-resolution DPT mask trunk one view at a time to keep
+  # T=3, V=8 within 24 GB; this changes only peak memory, not parameters or numerics.
+  frames_chunk_size: 1
+  num_people: 20
+  # relative-bias layout for T <= 90 (MAMMA / Harmony4D clips use T = 3)
+  temporal_rel_num_buckets: 64
+  temporal_rel_max_distance: 89
+  temporal_head_max_T: 90
+  mask_embed_dim: 128
+  mask_down_ratio: 1
+distributed:
+  backend: nccl
+  comms_dtype: None
+  find_unused_parameters: true
+  timeout_mins: 30
+  gradient_as_bucket_view: true
+  bucket_cap_mb: 25
+  broadcast_buffers: true
+cuda:
+  cudnn_deterministic: false
+  cudnn_benchmark: false
+  allow_tf32: true
+val_sequence_fraction: 0.1
+split_seed: 42

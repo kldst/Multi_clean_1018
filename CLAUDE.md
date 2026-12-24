@@ -266,3 +266,25 @@ self / cross / FF，無 RoPE、無時間偏差），其餘參數與 ckpt19 同�
   - 改成混合 batch（這個 clip 原版 + 鏡像 + 3 個其他 clip）、lr ≤ 2e-6 跑 60 步：跨腳只進步 1～3 cm，訓練誤差多 3～11%。
 - 使用者決定拿掉。程式（`mirror_aug.py`、`sys_smpl_multi.py` 的 `mirror_prob`、mirror config）已刪除，
   備份在 session scratchpad 的 `removed_mirror/`（之後可能被清掉）。
+
+## 看不到的人不當 GT：`min_visible_joints`（2026-12-24，預設開啟）
+- `SysSMPLMultiDataset(min_visible_joints=13)`：每個 sample 選完視角（之後若加裁切，也在裁切之後）判斷，某人在**每一個**選到的視角裡，
+  「在畫面內且該視角標為可見」的 body 關節都 ≤ 12 個（< 13）→ 這一幀把他的 `has_smpl` 設 0：不參加 Hungarian 配對，
+  原本會配給他的 slot 被訓練成「沒有人」，時序 loss 也自動跳過。只要有一個視角 ≥ 13 個關節就照常完整監督
+  （3D 全算，2D 只算畫面內的關節）。門檻 12 和 `view_selection: visible_people` 判斷「人在不在這個視角」用的是同一條線。
+  `min_visible_joints: null` 可關掉（舊行為）。
+- 判斷只用 GT 關節投影 + `visible_in_view`，所以 MAMMA / Harmony4D / 3DHP 都能用（不需要 BEDLAM 才有的 `mask_pixels`）。
+- 不裁切時影響很小（全部訓練 clip 用 GT 算，scratchpad `count_unseen_gt.py`）：MAMMA 518 有 0.128% 的 person-frame 被拿掉
+  （141,945 中 182；其中 44 個在 4 個視角一個關節都看不到），MAMMA 378 0.007%（93,348 中 7），集中在
+  `b1_all_2-6_C_200_00/be_zKWfBuy3QUaE` 等少數序列。主要是為之後的人物中心裁切準備：放大 2～3 倍後被切出畫面的人會多很多。
+- 是否拿掉看的是**這次實際選到的 4 個視角**（同票的視角隨機排序），所以同一個 clip 不同次取樣結果可能不同。
+
+## MPI-INF-3DHP 加進訓練：`train_mamma_joint_4v_3dhp`（2026-12-24，只跑過 smoke test）
+- = `Multi_clean_1018` 的 ep9lr（完整續訓 hard checkpoint_8，epoch 9–13，固定 lr heads 5.2e-7 / rel_bias 2.6e-6 /
+  aggregator 6.1e-8，困難樣本加權）＋ 第 4 個來源 3DHP：S1–S7（`sequence_include`，S8 留著測試）、每 10 幀開始一個 T=3 clip
+  （11,909 clips）、`dataset_weights [null, null, 0.15, 0.15]`（MAMMA 70% / Harmony4D 15% / 3DHP 15%）。
+  GT 是 NeuralAnnot SMPL-X、gender neutral，跟 MAMMA / Harmony4D 同一個 SMPL-X neutral。
+- 單卡一個 epoch 7,365 步（ep9lr 6,065）。smoke test（GPU 1，40 步）正常、87 GB；但 3DHP batch 的 loss 是其他來源的 ~9 倍
+  （objective 3.4 vs 0.38；camera 0.30 vs 0.0025、姿勢誤差 0.30 vs 0.064 rad）—— ckpt8 沒看過 3DHP。舊
+  `Multi_SMPL_Temporal` 3DHP run 一開始也這樣，後來收斂。固定在這麼小的 lr 可能學得很慢，正式跑之前要決定 lr。
+- 別台機器（例如 NCHC）上改 `mpi3dhp_compose_root=...` 等資料路徑。
